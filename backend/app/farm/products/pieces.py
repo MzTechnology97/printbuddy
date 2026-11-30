@@ -37,8 +37,8 @@ from backend.app.core.auth import (
 from backend.app.core.database import get_db
 from backend.app.farm.nas.access import read_file, run as access_run
 from backend.app.farm.plan import service as plan
-from backend.app.farm.plates.geometry import group, same_piece
-from backend.app.farm.plates.models import FarmPlate, FarmPlateYield
+from backend.app.farm.plates.geometry import group, hand, mirrored, name_side, object_key, same_piece, volume
+from backend.app.farm.plates.models import FarmPlate, FarmPlateYield, yield_names
 from backend.app.farm.plates.printer_map import PrinterModelResolver
 from backend.app.farm.plates.render import render_png
 from backend.app.farm.plates.service import (
@@ -57,7 +57,7 @@ from backend.app.farm.products.models import (
     component_shapes,
     not_part,
 )
-from backend.app.farm.products.shapes import ProductShapes, measured, product_shapes
+from backend.app.farm.products.shapes import RECOGNITION, ProductShapes, measured, product_shapes, saved_names
 from backend.app.models.library import LibraryFile
 from backend.app.models.project import Project
 
@@ -148,6 +148,9 @@ def _attach(shapes: list[FarmShape], target: FarmShape | None, yields: list[Farm
     if target is not None:
         target.fingerprints = [*(target.fingerprints or []), *fps]
         target.object_names = [*(target.object_names or []), *names] or None
+        # Saved under these names: one saying the other side (or, strict, a new one) no longer asks.
+        known = set(target.known_names or [])
+        target.known_names = sorted(known.union(*(saved_names(y) for y in yields)))
 
 
 async def _make_set(db: AsyncSession, product: FarmProduct, project: Project) -> FarmComponent | None:
@@ -265,21 +268,55 @@ async def set_kind(project_id: int, data: KindIn, db: AsyncSession = Depends(get
     return {"project_id": project_id, "kind": product.kind}
 
 
-def _by_shape(groups: list[list[int]], rows: list, shape_of) -> list[list[int]]:
-    """Geometry groups already linked to the same shape shown as one piece (other versions of the model)."""
-    out: list[list[int]] = []
-    seen: dict[int, list[int]] = {}
+def _by_shape(groups: list[list[int]], rows: list, own: ProductShapes) -> list[list[list[int]]]:
+    """The pieces to show, each as its geometry groups.
+
+    A geometry group is split by how the product reads its objects (a name saying the other side
+    leaves those objects to decide); groups already linked to the same shape show as one piece
+    (other versions of the model), and keep their groups so one can be separated again.
+    """
+    split: list[list[int]] = []
     for members in groups:
-        shapes = Counter(s for i in members if (s := shape_of(rows[i][0])) is not None)
-        shape_id = shapes.most_common(1)[0][0] if shapes else None
+        by: dict[tuple, list[int]] = {}
+        for i in members:
+            by.setdefault(own.match(rows[i][0]), []).append(i)
+        split.extend(by.values())
+    out: list[list[list[int]]] = []
+    seen: dict[int, list[list[int]]] = {}
+    for members in split:
+        shape_id = own.of(rows[members[0]][0])
         if shape_id is None:
-            out.append(members)
+            out.append([members])
         elif shape_id in seen:
-            seen[shape_id].extend(members)
+            seen[shape_id].append(members)
         else:
-            seen[shape_id] = list(members)
+            seen[shape_id] = [members]
             out.append(seen[shape_id])
     return out
+
+
+def _warnings(pieces: list[dict], fps: list[list], keys: list[set[str]], reasons: list[set[str]]) -> None:
+    """What to check on each piece, from its names and those of the others (``warnings`` codes).
+
+    - ``mirror_same_name``: another piece is its mirror image and has one of its names;
+    - ``same_name_other_geometry``: another piece with a different geometry has one of its names;
+    - ``names_disagree``: its names say both sides, or the other side of its shape;
+    - ``ambiguous``: its geometry is two shapes' (fix one of them);
+    - ``new_name``: strict recognition, a name not saved as this piece;
+    - ``both_hands``: it holds a piece and its mirror image (separate one of them).
+    """
+    for i, p in enumerate(pieces):
+        found = set(reasons[i])
+        for j in range(len(pieces)):
+            # The same geometry split by its names (or by shape) is said by ``names_disagree``.
+            if j != i and keys[i] & keys[j] and not same_piece(fps[i], fps[j]):
+                found.add("mirror_same_name" if mirrored(fps[i], fps[j]) else "same_name_other_geometry")
+        groups = p.get("groups") or []
+        if any(mirrored(a["fingerprint"], b["fingerprint"]) for a in groups for b in groups):
+            found.add("both_hands")
+        p["warnings"] = sorted(found)
+        for g in groups:
+            g.pop("fingerprint", None)
 
 
 @router.get("/products/{project_id}/pieces", dependencies=[products._read])
@@ -305,35 +342,63 @@ async def product_pieces(project_id: int, db: AsyncSession = Depends(get_db)) ->
     own = await _own(db, project_id)
 
     pieces = []
-    for members in _by_shape(group([r[0].fingerprint for r in rows]), rows, own.of):
+    fps: list[list] = []  # each piece's geometry, name keys and reasons, for the warnings
+    keys: list[set[str]] = []
+    reasons: list[set[str]] = []
+    for subgroups in _by_shape(group([r[0].fingerprint for r in rows]), rows, own):
+        members = [i for g in subgroups for i in g]
         items = [rows[i] for i in members]
         names = Counter(y.object_name for y, _, _ in items)
-        shape_counts = Counter(s for y, _, _ in items if (s := own.of(y)) is not None)
+        matches = [own.match(y) for y, _, _ in items]
+        shape_counts = Counter(s for s, _ in matches if s is not None)
         shape_id = shape_counts.most_common(1)[0][0] if shape_counts else None
         part, comp = by_shape.get(shape_id, (None, None))
         if product.kind == "set":
             part, comp = None, set_comp if shape_id in per_set else None
         models = {resolver.resolve(m).target_model or m for _, _, m in items if m}
-        pieces.append(
-            {
-                "yield_ids": [y.id for y, _, _ in items],
-                "image_yield_id": items[0][0].id,
-                "names": [n for n, _ in names.most_common(5)],
-                "plates": len({y.plate_id for y, _, _ in items}),
-                "files": sorted({files[f] for _, f, _ in items})[:3],
-                "file_count": len({f for _, f, _ in items}),
-                "printer_models": sorted(models),
-                "hand": int(items[0][0].fingerprint[5]),
-                "shape_id": shape_id,
-                "shape": shapes.get(shape_id) if shape_id else None,
-                "mixed": len(shape_counts) > 1,
-                "suggested_shape_id": None,
-                "quantity": (per_set.get(shape_id) if product.kind == "set" else part.quantity if part else None)
-                or (0 if not_part(product, items[0][0].fingerprint) else None),
-                "not_part": not_part(product, items[0][0].fingerprint),
-                "component": comp_dict(comp),
-            }
-        )
+        fp = items[0][0].fingerprint
+        all_names = [n for y, _, _ in items for n in yield_names(y)]
+        why = {r for _, r in matches if r}
+        if len({s for n in all_names if (s := name_side([n]))}) > 1:
+            why.add("names_disagree")  # its objects' names say both sides
+        piece = {
+            "yield_ids": [y.id for y, _, _ in items],
+            "image_yield_id": items[0][0].id,
+            "names": [n for n, _ in names.most_common(5)],
+            "plates": len({y.plate_id for y, _, _ in items}),
+            "files": sorted({files[f] for _, f, _ in items})[:3],
+            "file_count": len({f for _, f, _ in items}),
+            "printer_models": sorted(models),
+            "hand": hand(fp),
+            "shape_id": shape_id,
+            "shape": shapes.get(shape_id) if shape_id else None,
+            "mixed": len(shape_counts) > 1,
+            "suggested_shape_id": None,
+            "quantity": (per_set.get(shape_id) if product.kind == "set" else part.quantity if part else None)
+            or (0 if not_part(product, fp) else None),
+            "not_part": not_part(product, fp),
+            "component": comp_dict(comp),
+        }
+        if len(subgroups) > 1:  # other versions joined by their shape: each can be separated
+            piece["groups"] = []
+            for g in subgroups:
+                first = rows[g[0]][0]
+                piece["groups"].append(
+                    {
+                        "yield_ids": [rows[i][0].id for i in g],
+                        "image_yield_id": first.id,
+                        "names": [n for n, _ in Counter(rows[i][0].object_name for i in g).most_common(3)],
+                        "files": sorted({files[rows[i][1]] for i in g})[:3],
+                        "hand": hand(first.fingerprint),
+                        "volume_mm3": round(volume(first.fingerprint), 1),
+                        "fingerprint": first.fingerprint,  # for the warnings only
+                    }
+                )
+        pieces.append(piece)
+        fps.append(fp)
+        keys.append({object_key(n) for n in names})
+        reasons.append(why)
+    _warnings(pieces, fps, keys, reasons)
     open_names = sorted({n for p in pieces if p["shape_id"] is None for n in p["names"]})
     # By name only among this product's own shapes ("Corpo1" is everywhere), when the geometry agrees.
     scope = {s.id for s in own.shapes}
@@ -348,6 +413,7 @@ async def product_pieces(project_id: int, db: AsyncSession = Depends(get_db)) ->
     pieces.sort(key=lambda p: (p["not_part"], p["quantity"] is not None, -p["plates"]))  # to decide first
     return {
         "kind": product.kind,
+        "recognition": own.mode,
         "set": comp_dict(set_comp),
         "default_color": product_colors.most_common(1)[0][0] if product_colors else None,
         # Parts imported without a shape (whole products from Seller Hub): a piece can take one of them.
@@ -368,13 +434,18 @@ async def _piece_png(db: AsyncSession, y: FarmPlateYield, color: str | None) -> 
     lib_file = await db.scalar(LibraryFile.active().where(LibraryFile.id == plate.library_file_id)) if plate else None
     if lib_file is None:
         raise HTTPException(404, "Piece not found")
-    key = hashlib.sha256(f"{lib_file.id}|{plate.source_sha256}|{y.object_name}|{color}".encode()).hexdigest()[:32]
+    info = y.object_info or {}
+    # The instance drawn (a mirrored copy keeps its name): pictures from before instances keep their key.
+    which = (
+        f"{y.object_name}|{info.get('object_id')}:{info.get('instance')}" if info.get("object_id") else y.object_name
+    )
+    key = hashlib.sha256(f"{lib_file.id}|{plate.source_sha256}|{which}|{color}".encode()).hexdigest()[:32]
     cache = lib.get_library_thumbnails_dir() / "farm_pieces"
     path = cache / f"{key}.png"
     if not path.exists():
         name = y.object_name
         try:
-            mesh = await access_run(read_file, lib_file.file_path, lambda fh: object_mesh(fh, name))
+            mesh = await access_run(read_file, lib_file.file_path, lambda fh: object_mesh(fh, name, info))
         except Exception as exc:  # unreadable or odd 3MF: no picture, the page shows the name
             raise HTTPException(404, f"Cannot read the piece: {exc}"[:200]) from exc
         if mesh is None:
@@ -633,6 +704,51 @@ async def restore_product_piece(project_id: int, data: PieceRestoreIn, db: Async
     _mark_not_part(product, yields, False)
     await db.commit()
     return {"project_id": project_id, "not_part": len(product.not_part or [])}
+
+
+@router.put("/products/{project_id}/pieces/separate", dependencies=[products._update])
+async def separate_product_piece(project_id: int, data: PieceRestoreIn, db: AsyncSession = Depends(get_db)) -> dict:
+    """These objects' geometry leaves the product's shapes: shown on its own, to decide again.
+
+    For a piece joined by mistake to another (a mirrored copy saved as the same shape): nothing
+    else changes, its old shape keeps its other geometries and its component.
+    """
+    product = await _product(db, project_id)
+    yields = list((await db.execute(select(FarmPlateYield).where(FarmPlateYield.id.in_(data.yield_ids)))).scalars())
+    if not yields:
+        raise HTTPException(422, "Unknown piece")
+    _attach((await _own(db, project_id)).shapes, None, yields)
+    product.updated_at = products._now()
+    await db.commit()
+    return {"project_id": project_id, "separated": len(yields)}
+
+
+class RecognitionIn(BaseModel):
+    recognition: Literal["geometry", "geometry_name", "strict"]
+
+
+@router.put("/products/{project_id}/recognition", dependencies=[products._update])
+async def set_recognition(project_id: int, data: RecognitionIn, db: AsyncSession = Depends(get_db)) -> dict:
+    """How the product's pieces are recognised (see ``shapes``).
+
+    Switching to strict saves the names of the pieces recognised now as theirs, so nothing changes
+    until a new name shows up.
+    """
+    assert data.recognition in RECOGNITION
+    product = await _product(db, project_id)
+    if data.recognition == "strict":
+        own = await _own(db, project_id)
+        by_id = {s.id: s for s in own.shapes}
+        found: dict[int, set[str]] = {}
+        for y, _, _ in (await _product_rows(db, project_id))[1]:
+            if (sid := own.of(y)) is not None:
+                found.setdefault(sid, set()).update(saved_names(y))
+        for sid, names in found.items():
+            by_id[sid].known_names = sorted(set(by_id[sid].known_names or []) | names)
+    product.recognition = data.recognition
+    product.updated_at = products._now()
+    await db.commit()
+    return {"project_id": project_id, "recognition": product.recognition}
 
 
 class ProductPieceIn(BaseModel):

@@ -6,6 +6,14 @@ the same 3MF serves several products, each reading it with its own shapes, and a
 keeps its pieces. A plate is ready for a product when every object on it is one of its pieces
 or set aside as not part of it.
 
+The object's name is the second signal (``FarmProduct.recognition``):
+- ``geometry``: the geometry alone decides;
+- ``geometry_name`` (the default): the geometry decides, but a name saying the other side
+  ("Hook SX" for the shape "Hook DX") leaves the object to decide, unless that name was saved
+  as this piece;
+- ``strict``: a name not saved as this piece (nor the shape's own) always asks.
+Two shapes with the object's geometry never pick one silently: the object is to decide.
+
 Components from before the move to one product each (``project_id`` None) still read the old
 links on the objects (``farm_plate_yields.shape_id``) and confirmed plates.
 """
@@ -15,8 +23,8 @@ from __future__ import annotations
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.farm.plates.geometry import same_piece
-from backend.app.farm.plates.models import FarmPlate, FarmPlateYield
+from backend.app.farm.plates.geometry import measured, names_disagree, object_key, same_piece
+from backend.app.farm.plates.models import FarmPlate, FarmPlateYield, yield_names
 from backend.app.farm.products.folders import excluded_files
 from backend.app.farm.products.models import (
     FarmComponent,
@@ -27,9 +35,14 @@ from backend.app.farm.products.models import (
     not_part,
 )
 
+RECOGNITION = ("geometry", "geometry_name", "strict")
+DEFAULT_RECOGNITION = "geometry_name"
 
-def measured(fp: list | None) -> bool:
-    return bool(fp) and bool(fp[0])
+
+def saved_names(y) -> list[str]:
+    """The object names a piece is saved under (``FarmShape.known_names``)."""
+    info = getattr(y, "object_info", None) or {}
+    return sorted({object_key(n) for n in [y.object_name, *(info.get("names") or [])] if n})
 
 
 class ProductShapes:
@@ -39,23 +52,52 @@ class ProductShapes:
         self.product = product
         self.shapes = shapes
         self.codes = codes or set()  # its components' codes: plates from before shapes name them
+        self.used: set[int] = set()  # shapes its active components are printed as
 
-    def of(self, y: FarmPlateYield) -> int | None:
-        """The product's shape of this object, by geometry (by name without a measured mesh).
+    @property
+    def mode(self) -> str:
+        mode = getattr(self.product, "recognition", None)
+        return mode if mode in RECOGNITION else DEFAULT_RECOGNITION
+
+    def match(self, y: FarmPlateYield) -> tuple[int | None, str | None]:
+        """The product's shape of this object, and why it has none although its geometry is a shape's.
+
+        By geometry (by name without a measured mesh), then the name as :attr:`mode` says. Reasons:
+        ``names_disagree`` (the name says the other side) and ``new_name`` (strict: a name not saved
+        as this piece) leave it without a shape; ``ambiguous`` (several shapes have the geometry)
+        keeps the one its components use (else the oldest, as before), and says so.
 
         shortcut: a shape with no geometry yet (named by hand, or taken over with its component
         before the product had 3MFs) keeps the old link on the object; it ends at the first Salva.
         """
         fp = y.fingerprint
         if measured(fp):
-            found = next((s.id for s in self.shapes if any(same_piece(fp, f) for f in s.fingerprints or [])), None)
+            hits = [s for s in self.shapes if any(same_piece(fp, f) for f in s.fingerprints or [])]
         else:
-            found = next((s.id for s in self.shapes if y.object_name in (s.object_names or [])), None)
-        if found is None and y.shape_id is not None:
-            found = next(
-                (s.id for s in self.shapes if s.id == y.shape_id and not s.fingerprints and not s.object_names), None
-            )
-        return found
+            hits = [s for s in self.shapes if y.object_name in (s.object_names or [])]
+        if not hits and y.shape_id is not None:
+            hits = [s for s in self.shapes if s.id == y.shape_id and not s.fingerprints and not s.object_names]
+        if not hits:
+            return None, None
+        why = None
+        if len(hits) > 1:  # two shapes of one geometry (a copy kept by a merge): never a silent pick
+            used = [s for s in hits if s.id in self.used]
+            hits, why = (used if len(used) == 1 else hits[:1]), "ambiguous"
+        shape = hits[0]
+        if self.mode == "geometry":
+            return shape.id, why
+        key = object_key(y.object_name)
+        if key in set(shape.known_names or []):
+            return shape.id, why
+        if self.mode == "strict":
+            return (shape.id, why) if key == object_key(shape.name) else (None, "new_name")
+        if names_disagree(yield_names(y), [shape.name]):
+            return None, "names_disagree"
+        return shape.id, why
+
+    def of(self, y: FarmPlateYield) -> int | None:
+        """The product's shape of this object (see :meth:`match`)."""
+        return self.match(y)[0]
 
     def aside(self, y: FarmPlateYield) -> bool:
         return self.product is not None and not_part(self.product, y.fingerprint)
@@ -78,9 +120,10 @@ async def product_shapes(db: AsyncSession, project_ids: set[int] | None = None) 
     out = {p.project_id: ProductShapes(p, []) for p in (await db.execute(query)).scalars()}
     for shape in (await db.execute(shapes_query)).scalars():
         out.setdefault(shape.project_id, ProductShapes(None, [])).shapes.append(shape)
-    codes = select(FarmComponent.project_id, FarmComponent.code).where(FarmComponent.project_id.in_(out))
-    for project_id, code in (await db.execute(codes)).all():
-        out[project_id].codes.add(code)
+    for comp in (await db.execute(select(FarmComponent).where(FarmComponent.project_id.in_(out)))).scalars():
+        out[comp.project_id].codes.add(comp.code)
+        if comp.retired_at is None:
+            out[comp.project_id].used |= component_shapes(comp)
     return out
 
 

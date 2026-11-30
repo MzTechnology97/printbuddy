@@ -78,10 +78,14 @@ function PlateCard({ plate, fileName }: { plate: FarmPlateDetail; fileName: stri
         </p>
         {plate.warning && <p className="text-xs text-amber-400">{plate.warning}</p>}
         <ul className="space-y-1">
-          {plate.yields.map((y) => (
-            <li key={y.object_name} className="flex items-center gap-2 text-sm">
+          {plate.yields.map((y, i) => (
+            // Two pieces may share a name (a mirrored copy that kept it): keyed by position.
+            <li key={`${i}-${y.object_name}`} className="flex items-center gap-2 text-sm">
               <span className="text-white w-10 text-right shrink-0">{y.quantity}×</span>
-              <span className="text-bambu-gray break-all min-w-0 flex-1">{y.object_name}</span>
+              <span className="text-bambu-gray break-all min-w-0 flex-1">
+                {y.object_name}
+                {y.mirrored && <span className="text-xs"> · {t('farm.plates.mirroredCopy')}</span>}
+              </span>
             </li>
           ))}
         </ul>

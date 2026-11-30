@@ -19,7 +19,7 @@ from backend.app.core.database import get_db
 from backend.app.core.permissions import Permission
 from backend.app.farm.models import FarmLibraryFile
 from backend.app.farm.nas.access import read_file, run as access_run
-from backend.app.farm.plates.geometry import group
+from backend.app.farm.plates.geometry import group, hand, volume
 from backend.app.farm.plates.models import FarmPlate, FarmPlateYield, FarmPrinterModelMap
 from backend.app.farm.plates.printer_map import PrinterModelResolver, canonical_model
 from backend.app.farm.plates.service import (
@@ -115,6 +115,8 @@ def _plate_dict(
                 "shape_id": y.shape_id,
                 "suggested_shape_id": None if y.shape_id else (proposals or {}).get(y.id),
                 "component_code": y.component_code,
+                # A copy mirrored in the slicer: the other hand, even when it kept the name.
+                **({"mirrored": True} if (y.object_info or {}).get("mirror") else {}),
             }
             for y in plate.yields
         ],
@@ -282,8 +284,8 @@ async def list_pieces(db: AsyncSession = Depends(get_db), _=_read):
                 "mixed": len(shapes) > 1,
                 "unlinked": sum(1 for y, _, _ in items if y.shape_id is None and y.component_code is None),
                 "suggested_shape_id": None,
-                "volume_mm3": round(y0.fingerprint[0], 1),
-                "hand": int(y0.fingerprint[5]),
+                "volume_mm3": round(volume(y0.fingerprint), 1),
+                "hand": hand(y0.fingerprint),
                 "sample": {"library_file_id": file_id, "plate_index": plate_index},
             }
         )

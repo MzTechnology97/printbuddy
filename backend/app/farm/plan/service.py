@@ -97,7 +97,9 @@ def solid_grams(plate: FarmPlate) -> float | None:
     density = DENSITY.get(plate.materials[0].split("-")[0].upper())
     if density is None:
         return None
-    return round(sum(y.quantity * y.fingerprint[0] for y in plate.yields) / 1000 * density, 1)
+    from backend.app.farm.plates.geometry import volume
+
+    return round(sum(y.quantity * volume(y.fingerprint) for y in plate.yields) / 1000 * density, 1)
 
 
 async def load_config(db: AsyncSession) -> dict:

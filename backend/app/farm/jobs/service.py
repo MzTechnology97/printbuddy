@@ -538,7 +538,11 @@ async def fail_queued_jobs(db: AsyncSession, plate_ids: set[int], reason: str) -
 
 
 def _plate_objects(plate: FarmPlate) -> dict[str, int]:
-    return {y.object_name: y.quantity for y in plate.yields}
+    """Objects per name; a name two pieces share (a mirrored copy that kept it) counts both."""
+    out: dict[str, int] = {}
+    for y in plate.yields:
+        out[y.object_name] = out.get(y.object_name, 0) + y.quantity
+    return out
 
 
 async def job_change_reason(db: AsyncSession, job: FarmPrintJob) -> str | None:
@@ -970,6 +974,8 @@ async def _printed_pieces(db: AsyncSession, job: FarmPrintJob, excluded: list[st
     lost = Counter(match_object(name, objects) for name in excluded)
     if None in lost or any(lost[y.object_name] > y.quantity for y in plate.yields):
         return None
+    if any(objects.count(name) > 1 for name in lost):  # two pieces share the name (a mirrored copy): which one?
+        return None
     own = await product_shapes(db, {comp.project_id}) if comp.project_id is not None else {}
     full = _pieces(plate, comp, own)
     left = SimpleNamespace(
@@ -981,6 +987,7 @@ async def _printed_pieces(db: AsyncSession, job: FarmPrintJob, excluded: list[st
                 shape_id=y.shape_id,
                 component_code=y.component_code,
                 fingerprint=y.fingerprint,
+                object_info=y.object_info,
             )
             for y in plate.yields
         ],

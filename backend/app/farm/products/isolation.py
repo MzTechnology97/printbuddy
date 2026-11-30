@@ -27,7 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.database import get_db
-from backend.app.farm.plates.geometry import same_piece
+from backend.app.farm.plates.geometry import measured, same_piece
 from backend.app.farm.plates.models import FarmPlate, FarmPlateYield
 from backend.app.farm.products import routes as products
 from backend.app.farm.products.folders import file_products
@@ -45,7 +45,7 @@ router = APIRouter(tags=["farm"])  # mounted under /farm by the products router
 
 
 def _measured(fp: list | None) -> bool:
-    return bool(fp) and bool(fp[0])
+    return measured(fp)
 
 
 async def _objects(db: AsyncSession, product_rows: dict[int, FarmProduct]) -> dict[int, dict[int, list]]:

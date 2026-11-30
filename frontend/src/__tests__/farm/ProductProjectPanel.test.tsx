@@ -527,6 +527,55 @@ describe('FarmProductGate', () => {
     );
   });
 
+  it('warns about names, separates a version joined by mistake and sets how pieces are recognised', async () => {
+    const user = userEvent.setup();
+    const sent: unknown[] = [];
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const groups = [
+      { yield_ids: [1], image_yield_id: 1, names: ['Handle Left'], files: ['a.3mf'], hand: 1, volume_mm3: 860 },
+      { yield_ids: [2], image_yield_id: 2, names: ['Handle Left'], files: ['a.3mf'], hand: -1, volume_mm3: 860 },
+    ];
+    server.use(
+      http.get('/api/v1/farm/products/65/view', () => HttpResponse.json(view)),
+      http.get('/api/v1/farm/products/65/pieces', () =>
+        HttpResponse.json({
+          kind: 'kit',
+          recognition: 'geometry_name',
+          set: null,
+          default_color: 'Nero',
+          unshaped_parts: [],
+          pieces: [
+            piece({ yield_ids: [1, 2], shape_id: 7, shape: 'Handle', quantity: 1, groups, warnings: ['both_hands'] }),
+            piece({ yield_ids: [3], image_yield_id: 3, names: ['Clip SX'], warnings: ['names_disagree'] }),
+          ],
+        }),
+      ),
+      http.put('/api/v1/farm/products/65/pieces/separate', async ({ request }) => {
+        sent.push(['separate', await request.json()]);
+        return HttpResponse.json({ project_id: 65, separated: 1 });
+      }),
+      http.put('/api/v1/farm/products/65/recognition', async ({ request }) => {
+        sent.push(['recognition', await request.json()]);
+        return HttpResponse.json({ project_id: 65, recognition: 'strict' });
+      }),
+    );
+    sheet(65);
+    expect(await screen.findByText('It holds a piece and its mirror image: separate the wrong one.')).toBeInTheDocument();
+    expect(screen.getByText('Its object names say the other side: check it and save it.')).toBeInTheDocument();
+    expect(screen.getByText('Versions joined in this piece')).toBeInTheDocument();
+    const separate = screen.getAllByRole('button', { name: 'Separate Handle Left' });
+    await user.click(separate[1]);
+    expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining('Separate this version from "Handle"?'));
+    await user.selectOptions(screen.getByLabelText(/Recognise pieces by/), 'strict');
+    await waitFor(() =>
+      expect(sent).toEqual([
+        ['separate', { yield_ids: [2] }],
+        ['recognition', { recognition: 'strict' }],
+      ]),
+    );
+    confirm.mockRestore();
+  });
+
   it('warns when no plate holds a whole set, and splits it into a kit after confirming', async () => {
     const user = userEvent.setup();
     let sent: unknown;
