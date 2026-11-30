@@ -82,6 +82,7 @@ export interface FarmPlateDetail {
     shape_id: number | null;
     suggested_shape_id: number | null;
     component_code: string | null;
+    mirrored?: boolean; // a copy mirrored in the slicer: the other hand, even with the same name
   }[];
 }
 
@@ -332,10 +333,32 @@ export interface FarmProductPiece {
   quantity: number | null;
   not_part?: boolean; // marked "not part of the product": set aside
   component: { code: string; name: string; color: string | null; color_hex: string | null } | null;
+  /** What to check: see ``pieces._warnings`` (mirror_same_name, same_name_other_geometry, names_disagree, …). */
+  warnings?: FarmPieceWarning[];
+  /** Versions of the model joined in this piece by its shape: each can be separated. */
+  groups?: {
+    yield_ids: number[];
+    image_yield_id: number;
+    names: string[];
+    files: string[];
+    hand: number;
+    volume_mm3: number;
+  }[];
 }
+
+export type FarmPieceWarning =
+  | 'mirror_same_name'
+  | 'same_name_other_geometry'
+  | 'names_disagree'
+  | 'ambiguous'
+  | 'new_name'
+  | 'both_hands';
+
+export type FarmRecognition = 'geometry' | 'geometry_name' | 'strict';
 
 export interface FarmProductPieces {
   kind: FarmProductKind;
+  recognition?: FarmRecognition;
   set: { code: string; name: string; color: string | null; color_hex: string | null } | null;
   default_color: string | null;
   unshaped_parts: { code: string; name: string; quantity: number }[];
@@ -584,6 +607,16 @@ export const farmApi = {
     farmRequest<{ project_id: number; kind: FarmProductKind }>(`/products/${projectId}/kind`, {
       method: 'PUT',
       body: JSON.stringify({ kind }),
+    }),
+  separateProductPiece: (projectId: number, yieldIds: number[]) =>
+    farmRequest<{ project_id: number; separated: number }>(`/products/${projectId}/pieces/separate`, {
+      method: 'PUT',
+      body: JSON.stringify({ yield_ids: yieldIds }),
+    }),
+  setRecognition: (projectId: number, recognition: FarmRecognition) =>
+    farmRequest<{ project_id: number; recognition: FarmRecognition }>(`/products/${projectId}/recognition`, {
+      method: 'PUT',
+      body: JSON.stringify({ recognition }),
     }),
   restoreProductPiece: (projectId: number, yieldIds: number[]) =>
     farmRequest<{ project_id: number; not_part: number }>(`/products/${projectId}/pieces/restore`, {

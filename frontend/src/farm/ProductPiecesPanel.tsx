@@ -3,10 +3,16 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { Boxes, CheckCircle2, Loader2 } from 'lucide-react';
+import { AlertTriangle, Boxes, CheckCircle2, Loader2 } from 'lucide-react';
 import { Button } from '../components/Button';
 import { useToast } from '../contexts/ToastContext';
-import { farmApi, type FarmProductPiece, type FarmProductPieces, type FarmShape } from './api';
+import {
+  farmApi,
+  type FarmProductPiece,
+  type FarmProductPieces,
+  type FarmRecognition,
+  type FarmShape,
+} from './api';
 import './i18n';
 
 const INPUT =
@@ -56,6 +62,15 @@ function PieceRow({ projectId, piece, data, shapes, colors }: {
   const notPart = useMutation({
     mutationFn: () => farmApi.setProductPiece(projectId, { yield_ids: piece.yield_ids, quantity: 0 }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['farm'] }),
+    onError: (e: Error) => showToast(e.message, 'error'),
+  });
+  // A version joined to this piece by mistake (e.g. its mirror image) leaves it, to be decided again.
+  const separate = useMutation({
+    mutationFn: (yieldIds: number[]) => farmApi.separateProductPiece(projectId, yieldIds),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['farm'] });
+      showToast(t('farm.productPieces.separated'), 'success');
+    },
     onError: (e: Error) => showToast(e.message, 'error'),
   });
   const save = useMutation({
@@ -126,6 +141,33 @@ function PieceRow({ projectId, piece, data, shapes, colors }: {
           {piece.file_count > piece.files.length && ` (+${piece.file_count - piece.files.length})`}
           {piece.names.length > 1 && ` · ${piece.names.join(', ')}`}
         </p>
+        {piece.warnings?.map((w) => (
+          <p key={w} className="text-xs text-amber-400 flex items-start gap-1">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden />
+            {t(`farm.productPieces.warning_${w}`)}
+          </p>
+        ))}
+        {piece.groups && piece.groups.length > 1 && (
+          <div className="text-xs text-bambu-gray space-y-1">
+            <p>{t('farm.productPieces.versions')}</p>
+            <ul className="space-y-1">
+              {piece.groups.map((g) => (
+                <li key={g.yield_ids[0]} className="flex items-center gap-2">
+                  <img src={farmApi.pieceImageUrl(g.image_yield_id, hex)} alt="" loading="lazy"
+                    className="w-10 h-10 rounded bg-gray-300 object-contain shrink-0" />
+                  <span className="min-w-0 flex-1 break-all">{g.names.join(', ')} · {g.files.join(', ')}</span>
+                  <Button size="sm" variant="secondary" disabled={separate.isPending}
+                    aria-label={`${t('farm.productPieces.separate')} ${g.names[0] ?? ''}`}
+                    onClick={() => {
+                      if (window.confirm(t('farm.productPieces.separateConfirm', { shape: label }))) separate.mutate(g.yield_ids);
+                    }}>
+                    {t('farm.productPieces.separate')}
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2 text-sm">
           {linked ? (
             <span className="text-bambu-gray flex items-center gap-1">
@@ -198,11 +240,20 @@ function AsideRow({ projectId, piece }: { projectId: number; piece: FarmProductP
   );
 }
 
+const RECOGNITIONS: FarmRecognition[] = ['geometry_name', 'geometry', 'strict'];
+
 export function ProductPiecesPanel({ projectId }: { projectId: number }) {
   const { t } = useTranslation();
+  const { showToast } = useToast();
+  const queryClient = useQueryClient();
   const pieces = useQuery({ queryKey: ['farm', 'product-pieces', projectId], queryFn: () => farmApi.getProductPieces(projectId) });
   const shapes = useQuery({ queryKey: ['farm', 'shapes', projectId], queryFn: () => farmApi.getShapes(projectId) });
   const settings = useQuery({ queryKey: ['farm', 'plan-settings'], queryFn: farmApi.getPlanSettings });
+  const recognition = useMutation({
+    mutationFn: (mode: FarmRecognition) => farmApi.setRecognition(projectId, mode),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['farm'] }),
+    onError: (e: Error) => showToast(e.message, 'error'),
+  });
   const data = pieces.data;
   const main = data?.pieces.filter((p) => !p.not_part) ?? [];
   const aside = data?.pieces.filter((p) => p.not_part) ?? [];
@@ -211,6 +262,20 @@ export function ProductPiecesPanel({ projectId }: { projectId: number }) {
     <section className="space-y-2">
       <h3 className="text-sm font-semibold text-white">{t('farm.productPieces.title')}</h3>
       <p className="text-xs text-bambu-gray max-w-3xl">{t('farm.productPieces.intro')}</p>
+      {data && (
+        <div className="space-y-1">
+          <label className="flex flex-wrap items-center gap-2 text-xs text-bambu-gray">
+            {t('farm.productPieces.recognition')}
+            <select className={INPUT} value={data.recognition ?? 'geometry_name'} disabled={recognition.isPending}
+              onChange={(e) => recognition.mutate(e.target.value as FarmRecognition)}>
+              {RECOGNITIONS.map((r) => (
+                <option key={r} value={r}>{t(`farm.productPieces.recognition_${r}`)}</option>
+              ))}
+            </select>
+          </label>
+          <p className="text-xs text-bambu-gray max-w-3xl">{t('farm.productPieces.recognitionHint')}</p>
+        </div>
+      )}
       {pieces.isLoading ? (
         <Loader2 className="w-5 h-5 animate-spin text-bambu-green" />
       ) : !data?.pieces.length ? (

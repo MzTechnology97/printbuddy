@@ -118,6 +118,21 @@ const en = {
     open: 'To decide',
     mirrored: 'mirrored piece',
     counts: '{{open}} to decide · {{done}} in the product',
+    recognition: 'Recognise pieces by',
+    recognitionHint: 'Shape + name: the shape decides, but an object whose name says the other side (DX/SX, left/right…) waits for you. Strict: every object name not saved yet waits for you.',
+    recognition_geometry: 'Shape only',
+    recognition_geometry_name: 'Shape + object name (recommended)',
+    recognition_strict: 'Strict: every new name asks',
+    warning_mirror_same_name: 'Another piece is its mirror image and has the same name: check which side each one is.',
+    warning_same_name_other_geometry: 'Another piece with a different shape has the same name.',
+    warning_names_disagree: 'Its object names say the other side: check it and save it.',
+    warning_ambiguous: 'Its shape belongs to two pieces of the product: separate it from the wrong one.',
+    warning_new_name: 'A new object name: save it to confirm it is this piece.',
+    warning_both_hands: 'It holds a piece and its mirror image: separate the wrong one.',
+    versions: 'Versions joined in this piece',
+    separate: 'Separate',
+    separateConfirm: 'Separate this version from "{{shape}}"? It shows on its own, to decide again.',
+    separated: 'Separated: decide it again',
   },
   fidelity: {
     versionDrift: 'Project saved with {{project}}, sliced with {{slicer}}: machine G-code and settings not customised in the project can change',
@@ -334,7 +349,8 @@ const en = {
     confirmed: 'Plate {{index}} confirmed',
     more: 'Show more ({{count}})',
     open3d: 'Open in the 3D viewer',
-    view3d: '3D view'
+    view3d: '3D view',
+    mirroredCopy: 'mirrored copy'
   },
   pieces: {
     title: 'Pieces',
@@ -878,6 +894,21 @@ const it: typeof en = {
     open: 'Da decidere',
     mirrored: 'pezzo specchiato',
     counts: '{{open}} da decidere · {{done}} nel prodotto',
+    recognition: 'Riconosci i pezzi da',
+    recognitionHint: 'Forma + nome: decide la forma, ma un oggetto il cui nome dice l’altro lato (DX/SX, sinistra/destra…) aspetta te. Rigoroso: ogni nome di oggetto non ancora salvato aspetta te.',
+    recognition_geometry: 'Solo forma',
+    recognition_geometry_name: 'Forma + nome dell’oggetto (consigliato)',
+    recognition_strict: 'Rigoroso: ogni nome nuovo chiede',
+    warning_mirror_same_name: 'Un altro pezzo è la sua immagine speculare e ha lo stesso nome: controlla di che lato è ciascuno.',
+    warning_same_name_other_geometry: 'Un altro pezzo con una forma diversa ha lo stesso nome.',
+    warning_names_disagree: 'I nomi dei suoi oggetti dicono l’altro lato: controllalo e salvalo.',
+    warning_ambiguous: 'La sua forma appartiene a due pezzi del prodotto: separalo da quello sbagliato.',
+    warning_new_name: 'Un nome di oggetto nuovo: salvalo per confermare che è questo pezzo.',
+    warning_both_hands: 'Contiene un pezzo e la sua immagine speculare: separa quello sbagliato.',
+    versions: 'Versioni unite in questo pezzo',
+    separate: 'Separa',
+    separateConfirm: 'Separare questa versione da «{{shape}}»? Comparirà da sola, da decidere di nuovo.',
+    separated: 'Separato: decidilo di nuovo',
   },
   jobs: {
     title: 'Lavori in Accoda',
@@ -1086,7 +1117,8 @@ const it: typeof en = {
     confirmed: 'Piatto {{index}} confermato',
     more: 'Mostra altri ({{count}})',
     open3d: 'Apri nel visualizzatore 3D',
-    view3d: 'Vista 3D'
+    view3d: 'Vista 3D',
+    mirroredCopy: 'copia specchiata'
   },
   pieces: {
     title: 'Pezzi',

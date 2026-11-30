@@ -27,10 +27,15 @@ class FarmShape(Base):
     # Its pieces in the product's 3MFs, by geometry: [fingerprint, ...]; by name the objects without a mesh.
     fingerprints: Mapped[list | None] = mapped_column(JSON, nullable=True)
     object_names: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # Object names (``object_key``) saved as this piece: a name that says the other side, or (strict
+    # recognition) any new name, asks again unless it is one of these.
+    known_names: Mapped[list | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
-add_columns("farm_shapes", {"project_id": "INTEGER", "fingerprints": "JSON", "object_names": "JSON"})
+add_columns(
+    "farm_shapes", {"project_id": "INTEGER", "fingerprints": "JSON", "object_names": "JSON", "known_names": "JSON"}
+)
 
 
 @event.listens_for(Base.metadata, "after_create")
@@ -48,13 +53,13 @@ def _shape_names_per_product(target, connection, **kw) -> None:
         return
     have = {c["name"] for c in insp.get_columns("farm_shapes")}
     columns = ", ".join(
-        c for c in ("id", "name", "created_at", "project_id", "fingerprints", "object_names") if c in have
+        c for c in ("id", "name", "created_at", "project_id", "fingerprints", "object_names", "known_names") if c in have
     )
     connection.execute(
         text(
             "CREATE TABLE farm_shapes_new (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(200) NOT NULL,"
             " created_at DATETIME DEFAULT (CURRENT_TIMESTAMP), project_id INTEGER, fingerprints JSON,"
-            " object_names JSON)"
+            " object_names JSON, known_names JSON)"
         )
     )
     connection.execute(text(f"INSERT INTO farm_shapes_new ({columns}) SELECT {columns} FROM farm_shapes"))
@@ -150,6 +155,9 @@ class FarmProduct(Base):
     assemblies: Mapped[list | None] = mapped_column(JSON, nullable=True)
     # Imported from a Seller Hub listing (``sellerhub_import``): "to complete" until it has components.
     sellerhub_imported_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # How its pieces are recognised (``shapes.RECOGNITION``): "geometry", "geometry_name" (None: the default)
+    # or "strict".
+    recognition: Mapped[str | None] = mapped_column(String(20), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -164,6 +172,7 @@ add_columns(
         "not_part": "JSON",
         "assemblies": "JSON",
         "sellerhub_imported_at": "DATETIME",
+        "recognition": "VARCHAR(20)",
     },
 )
 

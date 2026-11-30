@@ -69,9 +69,18 @@ class FarmPlateYield(Base):
     component_code: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     # Geometry of the object (plates.geometry): NULL = not measured yet, [] = no mesh to measure.
     fingerprint: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # Which objects of the 3MF it is (``service.ParsedPiece.info``): one instance to draw, whether it is a
+    # mirrored copy, every object name and the names of its parts. NULL for pieces read before instances.
+    object_info: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     plate: Mapped[FarmPlate] = relationship(back_populates="yields")
 
 
+def yield_names(y: FarmPlateYield) -> list[str]:
+    """The names a piece goes by: its objects' and their parts' (the second signal after geometry)."""
+    info = y.object_info or {}
+    return [y.object_name, *(info.get("names") or []), *(info.get("parts") or [])]
+
+
 add_columns("farm_plates", {"parse_version": "INTEGER"})
-add_columns("farm_plate_yields", {"shape_id": "INTEGER", "fingerprint": "JSON"})
+add_columns("farm_plate_yields", {"shape_id": "INTEGER", "fingerprint": "JSON", "object_info": "JSON"})
