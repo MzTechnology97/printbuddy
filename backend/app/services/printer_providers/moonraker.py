@@ -1035,6 +1035,41 @@ class MoonrakerPrinterClient:
             return False
         return self._refresh_and_verify_cfs_slot(target_tray_id)
 
+    def _set_ace_tool_map(self, ams_mapping: list[int] | None, filename: str) -> bool:
+        """Point the sliced ``T<n>`` of ``filename`` at the ACE Pro slots chosen in Printbuddy.
+
+        ``ams_mapping[i]`` is the slot for the project's filament ``i + 1``, i.e. the sliced ``T<i>``;
+        an ACE slot's global tray id (``ams_id * 4 + slot``) is the driver's tool number. The driver
+        applies the map only while that file prints and clears it when the print ends.
+        """
+        units = self.state.raw_data.get("ams") if isinstance(self.state.raw_data, dict) else None
+        ace_tools = {
+            int(unit["id"]) * 4 + int(tray["id"])
+            for unit in units or []
+            if isinstance(unit, dict) and unit.get("module_type") == "ace_pro"
+            for tray in unit.get("tray") or []
+            if isinstance(tray, dict)
+        }
+        if not ace_tools or not ams_mapping:
+            return True
+        pairs: list[str] = []
+        for tool, target in enumerate(ams_mapping):
+            target = _safe_int(target)
+            if target is None or target < 0:
+                continue  # filament not used by this plate
+            if target not in ace_tools:
+                logger.warning("ACE tool map: T%d -> tray %d is not an ACE Pro slot; not starting", tool, target)
+                return False
+            pairs.append(f"{tool}:{target}")
+        if not pairs:
+            return True
+        # Also sent when every filament stays on its own slot: it records "as sliced" for this file, so a
+        # map the slicer wrote into the G-code (KEEP_EXISTING=1) doesn't override the choice made here.
+        command = f"ACE_SET_TOOL_MAP MAP={','.join(pairs)}"
+        if not any(char in filename for char in '"#;'):  # Klipper reads # and ; as a comment
+            command += f' FILE="{filename}"'  # without FILE the map applies to the print started next
+        return self.send_gcode(command)
+
     def _normalize_file_entries(self, entries: Any, normalized: str) -> list[dict[str, Any]]:
         files: list[dict[str, Any]] = []
         seen_dirs: set[str] = set()
@@ -2223,6 +2258,8 @@ class MoonrakerPrinterClient:
     def start_print(self, filename: str, plate_id: int = 1, **kwargs: Any) -> bool:  # noqa: ARG002
         normalized = self._normalize_gcodes_path(filename)
         if not self._prepare_creality_cfs_slot_for_print(kwargs.get("ams_mapping")):
+            return False
+        if not self._set_ace_tool_map(kwargs.get("ams_mapping"), normalized):
             return False
         try:
             self._post("printer/print/start", {"filename": normalized})

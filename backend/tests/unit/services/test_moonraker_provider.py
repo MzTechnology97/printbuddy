@@ -1107,6 +1107,56 @@ def test_moonraker_ace_pro_drying_commands(monkeypatch):
     assert client.state.raw_data["ams"][0]["dry_max_temp"] == 65
 
 
+def _ace_pro_client_for_print(monkeypatch):
+    client = MoonrakerPrinterClient("http://sv08.local:7125", printer_model="SV08")
+    client._apply_ace_pro(_ace_pro_status())
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(client, "send_gcode", lambda script: calls.append(("gcode", script)) or True)
+    monkeypatch.setattr(client, "_post", lambda path, payload: calls.append((path, payload)) or {})
+    return client, calls
+
+
+@pytest.mark.parametrize(
+    ("ams_mapping", "command"),
+    [
+        # Filament 1 (sliced T0) from slot T2, filament 3 (T2) from slot T0; filament 2 unused.
+        ([2, -1, 0], 'ACE_SET_TOOL_MAP MAP=0:2,2:0 FILE="models/cube.gcode"'),
+        # Every filament on its own slot: recorded as "print as sliced" for this file.
+        ([0, 1], 'ACE_SET_TOOL_MAP MAP=0:0,1:1 FILE="models/cube.gcode"'),
+    ],
+)
+def test_moonraker_start_print_sets_ace_pro_tool_map_first(monkeypatch, ams_mapping, command):
+    client, calls = _ace_pro_client_for_print(monkeypatch)
+
+    assert client.start_print("models/cube.gcode", ams_mapping=ams_mapping) is True
+
+    assert calls == [("gcode", command), ("printer/print/start", {"filename": "models/cube.gcode"})]
+
+
+def test_moonraker_start_print_ace_pro_without_mapping_prints_as_sliced(monkeypatch):
+    client, calls = _ace_pro_client_for_print(monkeypatch)
+
+    assert client.start_print("models/cube.gcode") is True
+
+    assert calls == [("printer/print/start", {"filename": "models/cube.gcode"})]
+
+
+def test_moonraker_start_print_refuses_a_mapping_outside_the_ace_pro(monkeypatch):
+    client, calls = _ace_pro_client_for_print(monkeypatch)
+
+    assert client.start_print("models/cube.gcode", ams_mapping=[5]) is False
+
+    assert calls == []  # nothing sent, the print doesn't start with the wrong spool
+
+
+def test_moonraker_ace_pro_tool_map_leaves_out_a_file_name_klipper_would_cut(monkeypatch):
+    client, calls = _ace_pro_client_for_print(monkeypatch)
+
+    assert client.start_print("models/cube #2.gcode", ams_mapping=[3]) is True
+
+    assert calls[0] == ("gcode", "ACE_SET_TOOL_MAP MAP=0:3")
+
+
 def test_moonraker_ace_pro_nothing_loaded_and_not_drying():
     status = _ace_pro_status()
     status["ace"]["current_index"] = -1
