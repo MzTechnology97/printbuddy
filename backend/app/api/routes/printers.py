@@ -2587,6 +2587,11 @@ async def start_drying(
         except (TypeError, ValueError):
             continue
 
+    if target_ams is not None and target_ams.get("module_type") == "ace_pro":
+        max_temp = int(target_ams.get("dry_max_temp") or 65)
+        if temp > max_temp:
+            raise HTTPException(400, f"The ACE Pro dries at {max_temp}°C at most")
+
     if target_ams is not None:
         reason_messages = {
             0: "Printer is busy",

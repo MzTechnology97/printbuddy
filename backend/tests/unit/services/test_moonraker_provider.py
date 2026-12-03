@@ -1092,6 +1092,21 @@ def test_moonraker_maps_ace_pro_slots_to_ams_shape():
     assert (broadcast["name"], broadcast["dry_time"], broadcast["module_type"]) == ("ACE Pro 1", 337, "ace_pro")
 
 
+def test_moonraker_ace_pro_drying_commands(monkeypatch):
+    client = MoonrakerPrinterClient("http://sv08.local:7125", printer_model="SV08")
+    client._apply_ace_pro(_ace_pro_status())
+    sent: list[str] = []
+    monkeypatch.setattr(client, "send_gcode", lambda script: sent.append(script) or True)
+
+    assert client.send_drying_command(0, 55, 4, mode=1, filament="PETG", rotate_tray=True) is True
+    assert client.send_drying_command(0, 0, 0, mode=0) is True
+    # Not an ACE Pro unit: nothing is sent.
+    assert client.send_drying_command(1, 55, 4) is False
+
+    assert sent == ["ACE_START_DRYING INSTANCE=0 TEMP=55 DURATION=240", "ACE_STOP_DRYING INSTANCE=0"]
+    assert client.state.raw_data["ams"][0]["dry_max_temp"] == 65
+
+
 def test_moonraker_ace_pro_nothing_loaded_and_not_drying():
     status = _ace_pro_status()
     status["ace"]["current_index"] = -1
