@@ -1043,6 +1043,7 @@ def printer_state_to_dict(state: PrinterState, printer_id: int | None = None, mo
             ams_units.append(
                 {
                     "id": int(ams_data.get("id", 0)),
+                    "name": ams_data.get("name"),
                     "humidity": humidity_value,
                     "temp": ams_data.get("temp"),
                     "is_ams_ht": is_ams_ht,

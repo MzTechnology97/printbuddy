@@ -549,6 +549,18 @@ def _moonraker_url_candidates(base_url: str) -> list[str]:
     return candidates
 
 
+def _ace_instance_objects(available: list[str]) -> list[str]:
+    """``ace_instance_<n>`` objects of the ACE Pro driver (acepro-any-klipper), in unit order."""
+    found = [name for name in available if name.startswith("ace_instance_") and name[13:].isdigit()]
+    return sorted(found, key=lambda name: int(name[13:]))
+
+
+def _ace_color(rgb: Any) -> str | None:
+    if isinstance(rgb, list) and len(rgb) == 3 and all(isinstance(v, int) and 0 <= v <= 255 for v in rgb):
+        return "#{:02X}{:02X}{:02X}".format(*rgb)
+    return None
+
+
 def _creality_cfs_slot_name(tray_id: int) -> str | None:
     if tray_id < 0 or tray_id > 15:
         return None
@@ -1288,6 +1300,81 @@ class MoonrakerPrinterClient:
         if isinstance(filament_rack, dict):
             self.state.raw_data["filament_rack"] = filament_rack
 
+    def _apply_ace_pro(self, status: dict[str, Any]) -> None:
+        """Map the Anycubic ACE Pro units of the acepro-any-klipper driver as AMS units.
+
+        Each ``ace_instance_<n>`` is a 4-slot unit; ``ace.lanes`` (one per tool, ``n*4 + slot``) carries
+        what the user set for a spool without RFID, and ``ace.current_index`` the tool loaded in the head.
+        """
+        manager = status.get("ace") if isinstance(status.get("ace"), dict) else {}
+        manager.pop("filaments", None)  # the driver's whole filament library: not printer state
+        lanes = {_safe_int(lane.get("lane")): lane for lane in manager.get("lanes") or [] if isinstance(lane, dict)}
+        current = _safe_int(manager.get("current_index"))
+        ams_units: list[dict[str, Any]] = []
+        for name in _ace_instance_objects(list(status)):
+            unit = status[name]
+            if not isinstance(unit, dict):
+                continue
+            ams_id = int(name[13:])
+            presence = unit.get("input_presence") or []
+            trays: list[dict[str, Any]] = []
+            for slot in unit.get("slots") or []:
+                index = _safe_int(slot.get("index")) if isinstance(slot, dict) else None
+                if index is None:
+                    continue
+                tool = _safe_int(slot.get("tool"))
+                tool = ams_id * 4 + index if tool is None else tool
+                lane = lanes.get(tool) or {}
+                material = str(slot.get("material") or "")
+                if material.lower() in ("", "unknown"):
+                    material = str(lane.get("material") or "")
+                loaded = (presence[index] == 1) if index < len(presence) else slot.get("status") == "ready"
+                temp = _safe_int(lane.get("nozzle_temp")) or _safe_int(slot.get("temp")) or None
+                trays.append(
+                    {
+                        "id": index,
+                        "slot": f"T{tool}",
+                        "tray_type": material,
+                        "tray_sub_brands": str(slot.get("custom_name") or lane.get("filament_name") or ""),
+                        # The driver reports black for a slot it knows nothing about: no colour without a material.
+                        "tray_color": (
+                            _normalize_creality_cfs_color(lane.get("color")) or _ace_color(slot.get("color"))
+                        )
+                        if material
+                        else None,
+                        "remain": -1,  # the ACE doesn't measure what is left on the spool
+                        "active": tool == current,
+                        "state": 11 if loaded else 9,
+                        "tray_uuid": "",
+                        "tag_uid": "",
+                        "vendor": str(slot.get("brand") or ""),
+                        "nozzle_temp_min": temp,
+                        "nozzle_temp_max": temp,
+                    }
+                )
+            if not trays:
+                continue
+            dryer = unit.get("dryer_status") if isinstance(unit.get("dryer_status"), dict) else {}
+            drying = dryer.get("status") == "drying"
+            ams_units.append(
+                {
+                    "id": ams_id,
+                    "name": f"ACE Pro {ams_id + 1}",
+                    "temp": _safe_int(unit.get("temp")),
+                    "humidity": None,  # no humidity sensor in the ACE Pro
+                    # As Bambu: minutes left and 2 = drying.
+                    "dry_time": (_safe_int(dryer.get("remain_time")) or 0) // 60 if drying else 0,
+                    "dry_status": 2 if drying else 0,
+                    "sw_ver": str(unit.get("firmware") or ""),
+                    "module_type": "ace_pro",
+                    "tray": trays,
+                }
+            )
+        if not ams_units:
+            return
+        self.state.raw_data["ams"] = ams_units
+        self.state.tray_now = current if current is not None and current >= 0 else 255
+
     def _apply_snapmaker_u1_status(self, status: dict[str, Any]) -> None:
         if not isinstance(status, dict):
             return
@@ -1798,6 +1885,12 @@ class MoonrakerPrinterClient:
         snapmaker_u1_status = self._query_snapmaker_u1_status(available_objects)
         if snapmaker_u1_status:
             status.update(snapmaker_u1_status)
+        ace_objects = _ace_instance_objects(available_objects)
+        if ace_objects:
+            try:
+                status.update(self._query_objects(["ace", *ace_objects]))
+            except Exception:  # noqa: BLE001 - the ACE Pro is optional; keep core Moonraker status healthy
+                pass
         self.state.connected = True
         self.state.raw_status = status
         self.state.raw_data = status
@@ -1873,6 +1966,7 @@ class MoonrakerPrinterClient:
             "smooth_time": _safe_float(extruder.get("smooth_time")),
         }
         self._apply_snapmaker_u1_status(status)
+        self._apply_ace_pro(status)
         _apply_moonraker_fans(self.state, status)
         self._emit_status_callbacks(previous_state)
         self._last_state = self.state.state
