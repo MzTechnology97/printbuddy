@@ -999,6 +999,144 @@ def test_moonraker_k2_openhost_never_sends_creality_m8200(monkeypatch):
     assert posts == [("printer/print/start", {"filename": "part.gcode"})]
 
 
+def _ace_pro_status():
+    """Anonymized `ace` + `ace_instance_0` of the acepro-any-klipper driver (ACE Pro on a Sovol SV08)."""
+    return {
+        "ace": {
+            "ace_instances": 1,
+            "current_index": 1,
+            "lanes": [
+                {"lane": "0", "material": "", "filament_name": "", "color": ""},
+                {
+                    "lane": "1",
+                    "material": "PETG-CF",
+                    "filament_name": "PETG-CF",
+                    "color": "#000000",
+                    "nozzle_temp": 250,
+                },
+                {"lane": "2", "material": "", "filament_name": "", "color": ""},
+                {"lane": "3", "material": "PP", "filament_name": "PP", "color": "#1A2B3C", "nozzle_temp": 240},
+            ],
+            "filaments": {"GEN-PLA": {"id": "GEN-PLA", "material": "PLA"}},
+        },
+        "ace_instance_0": {
+            "status": "ready",
+            "dryer_status": {"status": "drying", "target_temp": 55, "duration": 360, "remain_time": 20236},
+            "temp": 55,
+            "slots": [
+                {"index": 0, "tool": 0, "status": "ready", "color": [0, 0, 0], "material": "Unknown", "temp": 0},
+                {"index": 1, "tool": 1, "status": "ready", "color": [0, 0, 0], "material": "PETG-CF", "temp": 250},
+                {
+                    "index": 2,
+                    "tool": 2,
+                    "status": "ready",
+                    "color": [242, 101, 34],
+                    "material": "PLA",
+                    "rfid": True,
+                    "brand": "Acme",
+                    "custom_name": "Acme PLA Basic",
+                    "temp": 0,
+                },
+                {"index": 3, "tool": 3, "status": "ready", "color": [0, 0, 0], "material": "PP", "temp": 240},
+            ],
+            "input_presence": [0, 1, 1, 1],
+            "model": "Anycubic Color Engine Pro",
+            "firmware": "CV1.0.0",
+        },
+    }
+
+
+def test_moonraker_maps_ace_pro_slots_to_ams_shape():
+    client = MoonrakerPrinterClient("http://sv08.local:7125", printer_model="SV08")
+    status = _ace_pro_status()
+
+    client._apply_ace_pro(status)
+
+    (unit,) = client.state.raw_data["ams"]
+    assert (unit["id"], unit["name"], unit["temp"], unit["humidity"]) == (0, "ACE Pro 1", 55, None)
+    # Drying as on Bambu: minutes left, status 2.
+    assert (unit["dry_time"], unit["dry_status"], unit["sw_ver"]) == (337, 2, "CV1.0.0")
+    trays = unit["tray"]
+    assert [tray["slot"] for tray in trays] == ["T0", "T1", "T2", "T3"]
+    # Nothing known about slot 0: no material, and no colour even if the driver says black; no spool in it.
+    assert (trays[0]["tray_type"], trays[0]["tray_color"], trays[0]["state"]) == ("", None, 9)
+    assert trays[1] == {
+        "id": 1,
+        "slot": "T1",
+        "tray_type": "PETG-CF",
+        "tray_sub_brands": "PETG-CF",
+        "tray_color": "#000000",
+        "remain": -1,
+        "active": True,
+        "state": 11,
+        "tray_uuid": "",
+        "tag_uid": "",
+        "vendor": "",
+        "nozzle_temp_min": 250,
+        "nozzle_temp_max": 250,
+    }
+    # RFID spool: the colour the ACE read, the brand and name from the tag.
+    assert (trays[2]["tray_color"], trays[2]["vendor"], trays[2]["tray_sub_brands"]) == (
+        "#F26522",
+        "Acme",
+        "Acme PLA Basic",
+    )
+    # A colour set on the lane wins over the driver's default black.
+    assert trays[3]["tray_color"] == "#1A2B3C"
+    assert client.state.tray_now == 1
+    assert "filaments" not in status["ace"]  # the driver's filament library is not kept as printer state
+
+    from backend.app.services.printer_manager import printer_state_to_dict
+
+    broadcast = printer_state_to_dict(client.state)["ams"][0]
+    assert (broadcast["name"], broadcast["dry_time"], broadcast["module_type"]) == ("ACE Pro 1", 337, "ace_pro")
+
+
+def test_moonraker_ace_pro_nothing_loaded_and_not_drying():
+    status = _ace_pro_status()
+    status["ace"]["current_index"] = -1
+    status["ace_instance_0"]["dryer_status"] = {"status": "stop", "remain_time": 0}
+    client = MoonrakerPrinterClient("http://sv08.local:7125", printer_model="SV08")
+
+    client._apply_ace_pro(status)
+
+    unit = client.state.raw_data["ams"][0]
+    assert (unit["dry_time"], unit["dry_status"]) == (0, 0)
+    assert not any(tray["active"] for tray in unit["tray"])
+    assert client.state.tray_now == 255
+
+
+def test_moonraker_ace_pro_through_status_poll(monkeypatch):
+    client = MoonrakerPrinterClient("http://sv08.local:7125", printer_model="SV08")
+    queried: list[list[str]] = []
+
+    def fake_query(object_names):
+        queried.append(list(object_names))
+        if "ace" in object_names:
+            return _ace_pro_status()
+        return {"print_stats": {"state": "standby"}, "extruder": {"temperature": 25.0, "target": 0.0}}
+
+    monkeypatch.setattr(client, "_query_objects", fake_query)
+    monkeypatch.setattr(client, "_query_fan_status", lambda *args, **kwargs: {})
+    monkeypatch.setattr(client, "_available_objects", lambda: ["ace", "ace_state", "ace_instance_0", "extruder"])
+
+    assert client.request_status_update() is True
+
+    assert ["ace", "ace_instance_0"] in queried
+    assert [tray["tray_type"] for tray in client.state.raw_data["ams"][0]["tray"]] == ["", "PETG-CF", "PLA", "PP"]
+
+
+def test_moonraker_without_ace_pro_has_no_ams(monkeypatch):
+    client = MoonrakerPrinterClient("http://sv08.local:7125", printer_model="SV08")
+    monkeypatch.setattr(client, "_query_objects", lambda object_names: {"print_stats": {"state": "standby"}})
+    monkeypatch.setattr(client, "_query_fan_status", lambda *args, **kwargs: {})
+    monkeypatch.setattr(client, "_available_objects", lambda: ["extruder"])
+
+    assert client.request_status_update() is True
+
+    assert "ams" not in client.state.raw_data
+
+
 def test_moonraker_connect_stores_discovered_webcams(monkeypatch):
     client = MoonrakerPrinterClient("http://printer.local:7125")
 
