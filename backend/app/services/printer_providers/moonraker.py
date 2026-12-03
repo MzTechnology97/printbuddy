@@ -1365,6 +1365,7 @@ class MoonrakerPrinterClient:
                     # As Bambu: minutes left and 2 = drying.
                     "dry_time": (_safe_int(dryer.get("remain_time")) or 0) // 60 if drying else 0,
                     "dry_status": 2 if drying else 0,
+                    "dry_max_temp": _safe_int(unit.get("max_dryer_temperature")) or 65,
                     "sw_ver": str(unit.get("firmware") or ""),
                     "module_type": "ace_pro",
                     "tray": trays,
@@ -2030,6 +2031,25 @@ class MoonrakerPrinterClient:
             # accepted rather than surfacing a false UI failure.
             self.request_status_update()
         return True
+
+    def send_drying_command(
+        self,
+        ams_id: int,
+        temp: int,
+        duration: int,
+        mode: int = 1,
+        filament: str = "",  # noqa: ARG002 - Bambu-only, the ACE dries at the given temperature
+        rotate_tray: bool = False,  # noqa: ARG002 - Bambu-only
+    ) -> bool:
+        """Start (``mode=1``, ``duration`` in hours) or stop (``mode=0``) the dryer of an ACE Pro unit."""
+        units = self.state.raw_data.get("ams") if isinstance(self.state.raw_data, dict) else None
+        if not any(
+            isinstance(u, dict) and u.get("id") == ams_id and u.get("module_type") == "ace_pro" for u in units or []
+        ):
+            return False  # only the ACE Pro dryer is driven from here
+        if mode == 0:
+            return self.send_gcode(f"ACE_STOP_DRYING INSTANCE={ams_id}")
+        return self.send_gcode(f"ACE_START_DRYING INSTANCE={ams_id} TEMP={int(temp)} DURATION={int(duration) * 60}")
 
     def emergency_stop(self) -> bool:
         """Klipper's M112: heaters and motors off at once; it stays shut down until a firmware restart."""

@@ -4578,8 +4578,8 @@ function PrinterCard({
                                       compact
                                     />
                                   )}
-                                  {/* Drying button — only for AMS 2 Pro (n3f) and AMS-HT (n3s) */}
-                                  {status.supports_drying && (ams.module_type === 'n3f' || ams.module_type === 'n3s') && hasPermission('printers:control') && (
+                                  {/* Drying button — AMS 2 Pro (n3f), AMS-HT (n3s) and Anycubic ACE Pro on Klipper */}
+                                  {status.supports_drying && (ams.module_type === 'n3f' || ams.module_type === 'n3s' || ams.module_type === 'ace_pro') && hasPermission('printers:control') && (
                                     <button
                                       disabled={!!(ams.dry_sf_reason?.length && ams.dry_time === 0)}
                                       onClick={(e) => {
@@ -6698,16 +6698,18 @@ function PrinterCard({
                     <span>24h</span>
                   </div>
                 </div>
-                {/* Rotate tray */}
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={dryingRotateTray}
-                    onChange={e => setDryingRotateTray(e.target.checked)}
-                    className="w-3.5 h-3.5 accent-amber-500 rounded cursor-pointer"
-                  />
-                  <span className="text-[11px] text-bambu-gray">{t('printers.drying.rotateTray')}</span>
-                </label>
+                {/* Rotate tray (Bambu AMS only) */}
+                {dryingPopoverModuleType !== 'ace_pro' && (
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={dryingRotateTray}
+                      onChange={e => setDryingRotateTray(e.target.checked)}
+                      className="w-3.5 h-3.5 accent-amber-500 rounded cursor-pointer"
+                    />
+                    <span className="text-[11px] text-bambu-gray">{t('printers.drying.rotateTray')}</span>
+                  </label>
+                )}
               </div>
               {/* Footer */}
               <div className="shrink-0 px-3 pt-2.5 pb-3">

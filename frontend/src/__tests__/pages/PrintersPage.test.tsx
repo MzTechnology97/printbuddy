@@ -1147,6 +1147,51 @@ describe('PrintersPage', () => {
       expect(await screen.findByText('CFS T1')).toBeInTheDocument();
     });
 
+    it('offers drying for an Anycubic ACE Pro unit, without the Bambu spool rotation', async () => {
+      const user = userEvent.setup();
+      server.use(
+        http.get('/api/v1/printers/', () => HttpResponse.json([{
+          ...mockPrinters[0],
+          name: 'Sovol SV08',
+          provider: 'moonraker',
+          model: 'SV08',
+        }])),
+        http.get('/api/v1/printers/:id/status', () => HttpResponse.json({
+          ...mockPrinterStatus,
+          supports_drying: true,
+          ams: [{
+            id: 0,
+            name: 'ACE Pro 1',
+            humidity: null,
+            temp: 25,
+            is_ams_ht: false,
+            serial_number: '',
+            sw_ver: 'CV1.0.0',
+            dry_time: 0,
+            dry_status: 0,
+            dry_sub_status: 0,
+            dry_sf_reason: [],
+            module_type: 'ace_pro',
+            tray: [
+              { id: 0, tray_type: 'PETG', tray_color: '#000000', remain: -1, state: 11, tray_uuid: '' },
+              { id: 1, tray_type: '', tray_color: null, remain: -1, state: 9, tray_uuid: '' },
+              { id: 2, tray_type: 'PLA', tray_color: '#F26522', remain: -1, state: 11, tray_uuid: '' },
+              { id: 3, tray_type: 'PP', tray_color: '#808080', remain: -1, state: 11, tray_uuid: '' },
+            ],
+          }],
+        })),
+      );
+
+      render(<PrintersPage />);
+
+      expect(await screen.findByText('ACE Pro 1')).toBeInTheDocument();
+      await user.click(await screen.findByTitle('Start Drying'));
+      // The popover is open (its temperature field is there) and has no Bambu spool rotation.
+      expect(await screen.findByText('Temperature')).toBeInTheDocument();
+      expect(screen.getAllByRole('button', { name: 'Start Drying' })).toHaveLength(2);
+      expect(screen.queryByText('Rotate spool during drying')).toBeNull();
+    });
+
     it('shows Prusa models when Prusa is selected as printer type', async () => {
       const user = userEvent.setup();
 
