@@ -886,7 +886,8 @@ class BackgroundDispatchService:
                         printer_model=printer_model,
                         ftp_timeout=ftp_timeout,
                     )
-                    raise RuntimeError("Failed to start print")
+                    refusal = getattr(printer_manager.get_client(job.printer_id), "start_refusal", None)
+                    raise RuntimeError(refusal if isinstance(refusal, str) else "Failed to start print")
 
                 # Register the archive's local 3MF in the cover-cache so the
                 # /cover endpoint can skip FTP — we already have the file on
@@ -1102,7 +1103,8 @@ class BackgroundDispatchService:
                         ftp_timeout=ftp_timeout,
                     )
                     await db.rollback()
-                    raise RuntimeError("Failed to start print")
+                    refusal = getattr(printer_manager.get_client(job.printer_id), "start_refusal", None)
+                    raise RuntimeError(refusal if isinstance(refusal, str) else "Failed to start print")
 
                 # Same as the archive path: register the library file's local
                 # 3MF in the cover-cache so /cover skips FTP (#1166 follow-up).
