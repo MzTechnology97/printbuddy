@@ -452,3 +452,22 @@ class TestGcodeFileDiscriminator:
             )
 
         client.force_reconnect_stale_session.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_klipper_print_that_failed_at_once_is_not_requeued(db_session):
+    """The SV08 ACE macro errored the print before it was seen printing: on_print_complete fails it, no retry."""
+    get_status = MagicMock(return_value=_status("FAILED"))
+    client = SimpleNamespace(start_failed=True)
+    with (
+        patch("backend.app.services.print_scheduler.printer_manager.get_status", get_status),
+        patch("backend.app.services.print_scheduler.printer_manager.get_client", MagicMock(return_value=client)),
+        patch("backend.app.services.print_scheduler.async_session", db_session),
+    ):
+        await PrintScheduler._watchdog_print_start(
+            queue_item_id=1, printer_id=42, pre_state="IDLE", timeout=0.3, poll_interval=0.05
+        )
+
+    async with db_session() as db:
+        item = await db.get(PrintQueueItem, 1)
+        assert (item.status, item.dispatch_attempts or 0) == ("printing", 0)
