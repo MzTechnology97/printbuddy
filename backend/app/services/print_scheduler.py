@@ -2187,6 +2187,15 @@ class PrintScheduler:
         if self._printer_busy(item.printer_id):
             return
 
+        # fork: a printer feeding one spool (SV08 with its ACE Pro off) takes jobs of one material and colour only;
+        # another job waits, with the reason shown (a model-based one goes back to the pool).
+        reason = await self._single_spool_refusal(db, item)
+        if reason:
+            if item.waiting_reason != reason:
+                item.waiting_reason = reason
+                await db.commit()
+            return
+
         # Determine source: archive or library file
         archive = None
         library_file = None
@@ -2573,7 +2582,10 @@ class PrintScheduler:
                 pass  # Best-effort — don't fail the error handler
 
             # Print command failed - revert status
-            queue_failure.mark_failed(item, "Failed to send print command to printer", "start", technical=start_log)
+            # fork: the printer's own reason when it refused before sending (ACE_PRINT_INFO)
+            refusal = getattr(printer_manager.get_client(item.printer_id), "start_refusal", None)
+            reason = refusal if isinstance(refusal, str) else "Failed to send print command to printer"
+            queue_failure.mark_failed(item, reason, "start", technical=start_log)
             item.dispatching_at = None
             await db.commit()
             logger.error(
@@ -2593,6 +2605,20 @@ class PrintScheduler:
             )
 
             await self._power_off_if_needed(db, item)
+
+    async def _single_spool_refusal(self, db: AsyncSession, item: PrintQueueItem) -> str | None:
+        """Why a single-spool printer can't take this item: it needs more than one material or colour."""
+        raw = getattr(printer_manager.get_status(item.printer_id), "raw_data", None)
+        if not (isinstance(raw, dict) and raw.get("single_spool")):
+            return None
+        reqs = await self._get_filament_requirements(db, item) or []
+        kinds = {
+            (_canonical_filament_type(r.get("type") or ""), (r.get("color") or "").lstrip("#").lower()[:6])
+            for r in reqs
+        }
+        if len(kinds) < 2:
+            return None
+        return f"Needs {len(kinds)} filaments; the printer feeds one spool (ACE Pro off)"
 
     def _printer_busy(self, printer_id: int) -> bool:
         """The printer is printing, paused or starting a print now, so it must not be sent a start (#2598)."""

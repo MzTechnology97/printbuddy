@@ -703,6 +703,7 @@ class MoonrakerPrinterClient:
         self._has_status_sample = False
         self._last_bed_temp: float | None = None
         self._current_print_started_at: float | None = None
+        self.start_refusal: str | None = None  # fork: why start_print didn't send the last print (shown as its reason)
         self.webcams: list[dict[str, Any]] = []
         self._file_metadata: dict[str, dict[str, Any]] = {}  # fork: per printed file, read once
         self._heater_max_temp: dict[str, float] = {}  # fork: chamber heater -> its config max_temp
@@ -1035,13 +1036,36 @@ class MoonrakerPrinterClient:
             return False
         return self._refresh_and_verify_cfs_slot(target_tray_id)
 
-    def _set_ace_tool_map(self, ams_mapping: list[int] | None, filename: str) -> bool:
-        """Point the sliced ``T<n>`` of ``filename`` at the ACE Pro slots chosen in Printbuddy.
+    def _check_ace_print(self, ams_mapping: list[int] | None, filename: str) -> bool:
+        """Before the start, the ACE driver's own preview of what the start macro will do with the file.
 
-        ``ams_mapping[i]`` is the slot for the project's filament ``i + 1``, i.e. the sliced ``T<i>``;
-        an ACE slot's global tray id (``ams_id * 4 + slot``) is the driver's tool number. The driver
-        applies the map only while that file prints and clears it when the print ends.
+        ``ACE_PRINT_INFO`` (moves nothing) checks the file and the chosen map against the slots, or against
+        the external spool while the ACE Pro is off, and publishes ``ace.print_info``; a print it says would
+        stop is not sent, and ``start_refusal`` says why.
         """
+        raw = self.state.raw_data if isinstance(self.state.raw_data, dict) else {}
+        ace = raw.get("ace")
+        if not isinstance(ace, dict) or "print_info" not in ace or any(char in filename for char in '"#;'):
+            return True  # no ACE, or a driver without ACE_PRINT_INFO
+        pairs = self._ace_tool_pairs(ams_mapping)
+        if pairs is None:
+            return True  # the tool map refuses it next, with its reason
+        command = f'ACE_PRINT_INFO FILENAME="{filename}"' + (f" MAP={','.join(pairs)}" if pairs else "")
+        try:
+            self.send_gcode(command)
+            status = self._get("printer/objects/query?ace=print_info").get("status") or {}
+        except Exception:  # noqa: BLE001 - the check is advice: the start macro still guards the print
+            logger.warning("ACE_PRINT_INFO for %s failed; starting without the check", filename, exc_info=True)
+            return True
+        info = (status.get("ace") or {}).get("print_info") or {}
+        if info.get("filename") != filename.lstrip("/") or info.get("ok") is not False:
+            return True
+        self.start_refusal = str(info.get("error") or "ACE: no ready slot with the right material")
+        logger.warning("%s: %s", filename, self.start_refusal)
+        return False
+
+    def _ace_tool_pairs(self, ams_mapping: list[int] | None) -> list[str] | None:
+        """``<sliced tool>:<ACE tool>`` per used filament; None when a filament points outside the ACE Pro."""
         units = self.state.raw_data.get("ams") if isinstance(self.state.raw_data, dict) else None
         ace_tools = {
             int(unit["id"]) * 4 + int(tray["id"])
@@ -1051,7 +1075,7 @@ class MoonrakerPrinterClient:
             if isinstance(tray, dict)
         }
         if not ace_tools or not ams_mapping:
-            return True
+            return []
         pairs: list[str] = []
         for tool, target in enumerate(ams_mapping):
             target = _safe_int(target)
@@ -1059,8 +1083,21 @@ class MoonrakerPrinterClient:
                 continue  # filament not used by this plate
             if target not in ace_tools:
                 logger.warning("ACE tool map: T%d -> tray %d is not an ACE Pro slot; not starting", tool, target)
-                return False
+                return None
             pairs.append(f"{tool}:{target}")
+        return pairs
+
+    def _set_ace_tool_map(self, ams_mapping: list[int] | None, filename: str) -> bool:
+        """Point the sliced ``T<n>`` of ``filename`` at the ACE Pro slots chosen in Printbuddy.
+
+        ``ams_mapping[i]`` is the slot for the project's filament ``i + 1``, i.e. the sliced ``T<i>``;
+        an ACE slot's global tray id (``ams_id * 4 + slot``) is the driver's tool number. The driver
+        applies the map only while that file prints and clears it when the print ends. Nothing is sent
+        while the ACE Pro is off: no ACE units are published then.
+        """
+        pairs = self._ace_tool_pairs(ams_mapping)
+        if pairs is None:
+            return False
         if not pairs:
             return True
         # Also sent when every filament stays on its own slot: it records "as sliced" for this file, so a
@@ -1343,6 +1380,9 @@ class MoonrakerPrinterClient:
         """
         manager = status.get("ace") if isinstance(status.get("ace"), dict) else {}
         manager.pop("filaments", None)  # the driver's whole filament library: not printer state
+        if manager.get("ace_pro_enabled") is False:
+            self._apply_ace_external_spool(manager.get("external_spool"))
+            return
         lanes = {_safe_int(lane.get("lane")): lane for lane in manager.get("lanes") or [] if isinstance(lane, dict)}
         current = _safe_int(manager.get("current_index"))
         ams_units: list[dict[str, Any]] = []
@@ -1360,9 +1400,9 @@ class MoonrakerPrinterClient:
                 tool = _safe_int(slot.get("tool"))
                 tool = ams_id * 4 + index if tool is None else tool
                 lane = lanes.get(tool) or {}
-                material = str(slot.get("material") or "")
-                if material.lower() in ("", "unknown"):
-                    material = str(lane.get("material") or "")
+                material = str(slot.get("material") or "")  # the driver's own: what its start macro matches
+                if material.lower() == "unknown":
+                    material = ""
                 loaded = (presence[index] == 1) if index < len(presence) else slot.get("status") == "ready"
                 temp = _safe_int(lane.get("nozzle_temp")) or _safe_int(slot.get("temp")) or None
                 trays.append(
@@ -1410,6 +1450,32 @@ class MoonrakerPrinterClient:
             return
         self.state.raw_data["ams"] = ams_units
         self.state.tray_now = current if current is not None and current >= 0 else 255
+
+    def _apply_ace_external_spool(self, spool: Any) -> None:
+        """ACE Pro switched off in the driver: the printer feeds the one spool on its holder, as a Bambu external spool.
+
+        ``single_spool`` tells the queue to send it only jobs of one material and colour. The driver reports
+        the spool as ``ace.external_spool``: ``material``, ``color`` [r, g, b], ``name``, ``status``.
+        """
+        spool = spool if isinstance(spool, dict) else {}
+        # Not "ready": no spool set, so no material to match by (the printer doesn't check one either).
+        material = str(spool.get("material") or "") if spool.get("status") == "ready" else ""
+        material = "" if material.lower() == "unknown" else material
+        color = _ace_color(spool.get("color"))
+        self.state.raw_data["ams"] = []
+        self.state.raw_data["vt_tray"] = [
+            {
+                "id": 254,
+                "tray_type": material,
+                "tray_sub_brands": str(spool.get("name") or ""),
+                "tray_color": color if material else None,
+                "remain": -1,
+                "tray_uuid": "",
+                "tag_uid": "",
+            }
+        ]
+        self.state.raw_data["single_spool"] = True
+        self.state.tray_now = 254
 
     def _apply_snapmaker_u1_status(self, status: dict[str, Any]) -> None:
         if not isinstance(status, dict):
@@ -2257,7 +2323,10 @@ class MoonrakerPrinterClient:
 
     def start_print(self, filename: str, plate_id: int = 1, **kwargs: Any) -> bool:  # noqa: ARG002
         normalized = self._normalize_gcodes_path(filename)
+        self.start_refusal = None
         if not self._prepare_creality_cfs_slot_for_print(kwargs.get("ams_mapping")):
+            return False
+        if not self._check_ace_print(kwargs.get("ams_mapping"), normalized):
             return False
         if not self._set_ace_tool_map(kwargs.get("ams_mapping"), normalized):
             return False

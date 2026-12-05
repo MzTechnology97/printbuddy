@@ -1149,6 +1149,76 @@ def test_moonraker_start_print_refuses_a_mapping_outside_the_ace_pro(monkeypatch
     assert calls == []  # nothing sent, the print doesn't start with the wrong spool
 
 
+def _print_info(ok: bool, filename: str = "models/cube.gcode") -> dict:
+    """Shape of the driver's ace.print_info (values made up)."""
+    row = {"tool": 0, "material": "ABS", "name": "Generic ABS", "color": "#FFFFFF", "slot": 2}
+    row |= {"slot_material": "PLA", "slot_color": "#F26522", "source": "auto", "reason": None, "color_differs": True}
+    error = "" if ok else "ACE: no ready slot with the right material (T0 ABS). Load the right spool, then start again"
+    return {"filename": filename, "tools": [row], "ok": ok, "error": error, "has_slicer_data": True}
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_moonraker_start_print_asks_ace_print_info_first(monkeypatch, ok):
+    client, calls = _ace_pro_client_for_print(monkeypatch)
+    client.state.raw_data["ace"] = {"ace_pro_enabled": True, "print_info": {}}  # a driver with ACE_PRINT_INFO
+    asked: list[str] = []
+    reply = {"status": {"ace": {"print_info": _print_info(ok)}}}
+    monkeypatch.setattr(client, "_get", lambda path, **kwargs: asked.append(path) or reply)
+
+    assert client.start_print("models/cube.gcode", ams_mapping=[2]) is ok
+
+    assert calls[0] == ("gcode", 'ACE_PRINT_INFO FILENAME="models/cube.gcode" MAP=0:2')
+    assert asked == ["printer/objects/query?ace=print_info"]
+    if ok:
+        assert calls[1:] == [
+            ("gcode", 'ACE_SET_TOOL_MAP MAP=0:2 FILE="models/cube.gcode"'),
+            ("printer/print/start", {"filename": "models/cube.gcode"}),
+        ]
+        assert client.start_refusal is None
+    else:
+        assert calls[1:] == []  # not sent: the start macro would stop it
+        assert client.start_refusal.startswith("ACE: no ready slot with the right material (T0 ABS)")
+
+
+def test_moonraker_start_print_ignores_print_info_of_another_file(monkeypatch):
+    client, calls = _ace_pro_client_for_print(monkeypatch)
+    client.state.raw_data["ace"] = {"ace_pro_enabled": True, "print_info": {}}
+    reply = {"status": {"ace": {"print_info": _print_info(False, filename="other.gcode")}}}
+    monkeypatch.setattr(client, "_get", lambda path, **kwargs: reply)
+
+    assert client.start_print("models/cube.gcode") is True
+    assert calls[-1] == ("printer/print/start", {"filename": "models/cube.gcode"})
+
+
+@pytest.mark.parametrize(
+    ("spool", "tray_type", "tray_color"),
+    [
+        (
+            {"material": "PETG", "color": [16, 32, 48], "name": "Generic PETG", "status": "ready", "tool": 4},
+            "PETG",
+            "#102030",
+        ),
+        ({"material": "PETG", "color": [16, 32, 48], "name": "", "status": "empty", "tool": 4}, "", None),  # not set
+    ],
+)
+def test_moonraker_ace_pro_off_is_a_single_spool_printer(monkeypatch, spool, tray_type, tray_color):
+    status = _ace_pro_status()
+    status["ace"] |= {"ace_pro_enabled": False, "external_spool": spool}
+    client = MoonrakerPrinterClient("http://sv08.local:7125", printer_model="SV08")
+    client._apply_ace_pro(status)
+
+    raw = client.state.raw_data
+    assert (raw["ams"], raw["single_spool"], client.state.tray_now) == ([], True, 254)
+    assert (raw["vt_tray"][0]["tray_type"], raw["vt_tray"][0]["tray_color"]) == (tray_type, tray_color)
+
+    # No tool map with the ACE off: the file prints on the one spool.
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(client, "send_gcode", lambda script: calls.append(("gcode", script)) or True)
+    monkeypatch.setattr(client, "_post", lambda path, payload: calls.append((path, payload)) or {})
+    assert client.start_print("models/cube.gcode", ams_mapping=[254]) is True
+    assert calls == [("printer/print/start", {"filename": "models/cube.gcode"})]
+
+
 def test_moonraker_ace_pro_tool_map_leaves_out_a_file_name_klipper_would_cut(monkeypatch):
     client, calls = _ace_pro_client_for_print(monkeypatch)
 
