@@ -2778,6 +2778,11 @@ class PrintScheduler:
                 # to our submission_id almost immediately (#1078).
                 scheduler._release_dispatch_hold(printer_id)
                 return
+            if getattr(printer_manager.get_client(printer_id), "start_failed", False) is True:
+                # fork: Klipper took the print and failed it at once (e.g. the ACE macro found no
+                # slot with the material). on_print_complete fails the item; it must not go back in the queue.
+                scheduler._release_dispatch_hold(printer_id)
+                return
 
         # No transition. Revert the item so the scheduler can retry.
         # Drop the in-memory hold so the retry isn't blocked by it.

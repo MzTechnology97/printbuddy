@@ -111,6 +111,9 @@ _HISTORY_END = {
     "server_exit": "failed",
     "interrupted": "failed",
 }
+# fork: how long after start_print a print that errors without being seen printing counts as that start's
+# (the dispatch watchdogs wait 90 s).
+_START_CHECK_SECONDS = 120
 
 
 def _heater_temperature(values: dict[str, Any]) -> float:
@@ -711,6 +714,12 @@ class MoonrakerPrinterClient:
         self._has_status_sample = False
         self._last_bed_temp: float | None = None
         self._current_print_started_at: float | None = None
+        # fork: the file start_print just started and when (wall clock, as Moonraker's history), until the
+        # print is seen running; a print that errors before that (a start macro's check) is still a print.
+        self._start_check: tuple[str, float] | None = None
+        self._start_check_polled_at = 0.0
+        self._failed_start_pending = False
+        self.start_failed = False  # read by the dispatch watchdogs: the print started and failed at once
         self.webcams: list[dict[str, Any]] = []
         self._file_metadata: dict[str, dict[str, Any]] = {}  # fork: per printed file, read once
         self._heater_max_temp: dict[str, float] = {}  # fork: chamber heater -> its config max_temp
@@ -1831,6 +1840,25 @@ class MoonrakerPrinterClient:
         previous_running = previous_state in {"RUNNING", "PAUSE"}
         current_running = current_state in {"RUNNING", "PAUSE"}
 
+        if current_running:
+            self._start_check = None
+            self._failed_start_pending = False
+        elif self._failed_start_pending:
+            # Second half of a print that failed before it was seen printing: end it as it was started,
+            # a few seconds later so the start's archive and queue update are done first.
+            if time.monotonic() - (self._current_print_started_at or 0.0) < 3:
+                return
+            self._failed_start_pending = False
+            previous_running = True
+        elif self._start_check and current_state == "FAILED" and self._started_print_failed():
+            self._start_check = None
+            self._failed_start_pending = True  # the end goes out with a later status, after the start
+            self.start_failed = True
+            self._current_print_started_at = time.monotonic()
+            if self.on_print_start:
+                self.on_print_start(self._build_lifecycle_payload())
+            return
+
         # Do not fire a synthetic start on the very first poll. If Printbuddy
         # starts while a printer is already running, the restart-recovery path
         # owns that case; this edge detector is for new Moonraker transitions.
@@ -1855,6 +1883,33 @@ class MoonrakerPrinterClient:
                 payload["status"] = "stopped"
             if self.on_print_complete:
                 self.on_print_complete(payload)
+
+    def _started_print_failed(self) -> bool:
+        """Moonraker's newest job is the file start_print just started, and it ended in error.
+
+        The print can error before any status shows it printing (a start macro refusing it, e.g. the
+        ACE Pro finding no slot with the file's material): the history tells it from an older error.
+        """
+        filename, requested_at = self._start_check or ("", 0.0)
+        now = time.time()
+        if now - requested_at > _START_CHECK_SECONDS:
+            self._start_check = None  # long gone: whatever failed now isn't that start
+            return False
+        if now - self._start_check_polled_at < 2:  # a printer left in error by an older print pushes often
+            return False
+        self._start_check_polled_at = now
+        try:
+            jobs = self._get("server/history/list?limit=1&order=desc").get("jobs") or []
+        except Exception:  # noqa: BLE001 - no history: the dispatch watchdog's timeout still applies
+            return False
+        job = jobs[0] if jobs and isinstance(jobs[0], dict) else {}
+        job_file = str(job.get("filename") or "").strip("/")
+        return (
+            _HISTORY_END.get(job.get("status")) == "failed"
+            and (job_file == filename or job_file.endswith("/" + filename) or filename.endswith("/" + job_file))
+            # start_time is the printer's clock: allow for it running behind this server's
+            and (_safe_float(job.get("start_time")) or 0.0) >= requested_at - 60
+        )
 
     def _klippy_not_ready(self, previous_state: str | None) -> bool:
         """Moonraker answers but Klipper doesn't (config error, MCU lost, starting): in error, not offline."""
@@ -2271,6 +2326,10 @@ class MoonrakerPrinterClient:
             return False
         if not self._set_ace_tool_map(kwargs.get("ams_mapping"), normalized):
             return False
+        # Set before the request: the websocket can push the print's error before Moonraker answers it.
+        self._start_check = (normalized, time.time())
+        self._failed_start_pending = False
+        self.start_failed = False
         try:
             self._post("printer/print/start", {"filename": normalized})
         except httpx.ReadTimeout:
