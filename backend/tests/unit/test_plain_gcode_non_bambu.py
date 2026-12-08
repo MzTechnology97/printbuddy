@@ -236,8 +236,8 @@ async def test_reprint_archive_still_sends_the_3mf_to_bambu(tmp_path):
         stack.enter_context(patch(f"{BD}.upload_file_async", ftp_upload))
         await BackgroundDispatchService()._run_reprint_archive(_job("reprint_archive"))
 
-    assert ftp_upload.call_args.args[2:4] == (archive_file, "/Bracket.3mf")
-    assert start_print.call_args.args[1] == "Bracket.3mf"
+    assert ftp_upload.call_args.args[2:4] == (archive_file, "/Bracket.gcode.3mf")
+    assert start_print.call_args.args[1] == "Bracket.gcode.3mf"
 
 
 # ---------------------------------------------------------------- print queue

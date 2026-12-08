@@ -4400,8 +4400,8 @@ async def on_print_complete(printer_id: int, data: dict):
             if printer and not keep and _should_attempt_bambu_ftp_archive(printer):
                 from backend.app.services.bambu_ftp import delete_file_async
 
-                # Try both .3mf and .gcode extensions — the printer may have either
-                for ext in (".3mf", ".gcode"):
+                # Try each extension the printer may have; fork: Printbuddy now sends .gcode.3mf
+                for ext in (".gcode.3mf", ".3mf", ".gcode"):
                     remote_path = f"/{subtask_name}{ext}"
                     # Retry up to 3 times — the printer may still lock the filesystem briefly after a print ends
                     for attempt in range(1, 4):
