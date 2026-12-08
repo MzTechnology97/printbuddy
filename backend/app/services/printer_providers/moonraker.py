@@ -561,6 +561,14 @@ def _ace_color(rgb: Any) -> str | None:
     return None
 
 
+def _ace_remain(entry: Any) -> int:
+    """Percent left of an ``ace.spool_remaining`` entry, -1 when the driver has no estimate."""
+    percent = entry.get("percent") if isinstance(entry, dict) else None
+    if isinstance(percent, bool) or not isinstance(percent, (int, float)):
+        return -1
+    return max(0, min(100, round(percent)))
+
+
 def _creality_cfs_slot_name(tray_id: int) -> str | None:
     if tray_id < 0 or tray_id > 15:
         return None
@@ -1345,6 +1353,8 @@ class MoonrakerPrinterClient:
         manager.pop("filaments", None)  # the driver's whole filament library: not printer state
         lanes = {_safe_int(lane.get("lane")): lane for lane in manager.get("lanes") or [] if isinstance(lane, dict)}
         current = _safe_int(manager.get("current_index"))
+        # The driver's own estimate per tool (the ACE firmware measures nothing); absent on older drivers.
+        remaining = manager.get("spool_remaining") if isinstance(manager.get("spool_remaining"), dict) else {}
         ams_units: list[dict[str, Any]] = []
         for name in _ace_instance_objects(list(status)):
             unit = status[name]
@@ -1377,7 +1387,7 @@ class MoonrakerPrinterClient:
                         )
                         if material
                         else None,
-                        "remain": -1,  # the ACE doesn't measure what is left on the spool
+                        "remain": _ace_remain(remaining.get(str(tool))),
                         "active": tool == current,
                         "state": 11 if loaded else 9,
                         "tray_uuid": "",

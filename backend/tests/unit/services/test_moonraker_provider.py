@@ -1092,6 +1092,21 @@ def test_moonraker_maps_ace_pro_slots_to_ams_shape():
     assert (broadcast["name"], broadcast["dry_time"], broadcast["module_type"]) == ("ACE Pro 1", 337, "ace_pro")
 
 
+def test_moonraker_ace_pro_shows_the_driver_spool_remaining():
+    status = _ace_pro_status()
+    # Shape of `ace.spool_remaining` (driver's estimate, keyed by tool); no entry for tool 0 and 3.
+    status["ace"]["spool_remaining"] = {
+        "1": {"total_m": 325.0, "remaining_m": 130.3, "remaining_g": 399, "percent": 40.1, "source": "klipper"},
+        "2": {"total_m": 330.0, "remaining_m": 330.0, "remaining_g": 985, "percent": 100.0, "source": "klipper"},
+    }
+    client = MoonrakerPrinterClient("http://sv08.local:7125", printer_model="SV08")
+
+    client._apply_ace_pro(status)
+
+    trays = client.state.raw_data["ams"][0]["tray"]
+    assert [tray["remain"] for tray in trays] == [-1, 40, 100, -1]
+
+
 def test_moonraker_ace_pro_drying_commands(monkeypatch):
     client = MoonrakerPrinterClient("http://sv08.local:7125", printer_model="SV08")
     client._apply_ace_pro(_ace_pro_status())
