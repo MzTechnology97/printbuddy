@@ -260,6 +260,8 @@ export interface FarmJobIn {
   force_slice?: boolean;
   /** With a chosen printer: send it even without the spool loaded; it starts by itself when the printer is free. */
   ignore_spool?: boolean;
+  /** Slots matched by material alone: a colour other than the component's or the 3MF's doesn't stop it. */
+  ignore_colour?: boolean;
 }
 
 export interface FarmPrinterSpool {
