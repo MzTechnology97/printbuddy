@@ -28,11 +28,11 @@ def test_scheduler_remote_filename_preserves_gcode_for_moonraker_providers():
     assert scheduler._remote_filename_for_provider("Cable Holder.gcode", "klipper") == "Cable_Holder.gcode"
 
 
-def test_scheduler_remote_filename_keeps_bambu_3mf_rewrite():
+def test_scheduler_remote_filename_names_bambu_files_gcode_3mf():
     scheduler = PrintScheduler()
 
-    assert scheduler._remote_filename_for_provider("Cable Holder.gcode.3mf", "bambu") == "Cable_Holder.3mf"
-    assert scheduler._remote_filename_for_provider("Cable Holder.3mf", "bambu") == "Cable_Holder.3mf"
+    assert scheduler._remote_filename_for_provider("Cable Holder.gcode.3mf", "bambu") == "Cable_Holder.gcode.3mf"
+    assert scheduler._remote_filename_for_provider("Cable Holder.3mf", "bambu") == "Cable_Holder.gcode.3mf"
 
 
 @pytest.mark.asyncio

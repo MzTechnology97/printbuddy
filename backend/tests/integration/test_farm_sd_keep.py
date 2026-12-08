@@ -130,7 +130,11 @@ async def test_a_kept_file_is_not_deleted_at_the_end_of_the_print():
 
 @pytest.mark.asyncio
 async def test_without_the_setting_the_file_is_deleted_as_before():
-    assert await complete(_printer(), PRINT, keep=False) == ["/Sopra__1a2b3c4d.3mf", "/Sopra__1a2b3c4d.gcode"]
+    assert await complete(_printer(), PRINT, keep=False) == [
+        "/Sopra__1a2b3c4d.gcode.3mf",
+        "/Sopra__1a2b3c4d.3mf",
+        "/Sopra__1a2b3c4d.gcode",
+    ]
 
 
 @pytest.mark.asyncio

@@ -42,9 +42,11 @@ def test_remote_filename_preserves_gcode_for_prusalink_and_moonraker():
     )
 
 
-def test_remote_filename_keeps_bambu_3mf_rewrite():
-    assert background_dispatch._remote_filename_for_provider("Cable Holder.gcode.3mf", "bambu") == "Cable_Holder.3mf"
-    assert background_dispatch._remote_filename_for_provider("Cable Holder.3mf", "bambu") == "Cable_Holder.3mf"
+def test_remote_filename_names_bambu_files_gcode_3mf():
+    assert (
+        background_dispatch._remote_filename_for_provider("Cable Holder.gcode.3mf", "bambu") == "Cable_Holder.gcode.3mf"
+    )
+    assert background_dispatch._remote_filename_for_provider("Cable Holder.3mf", "bambu") == "Cable_Holder.gcode.3mf"
 
 
 @pytest.mark.asyncio

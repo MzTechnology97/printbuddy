@@ -566,7 +566,9 @@ class BackgroundDispatchService:
         """Build the printer-side name without leaking Bambu rules to HTTP providers.
 
         Bambu network printing expects the uploaded project to be a 3MF-style
-        SD-card object and historically starts it via ``ftp://<name>.3mf``. Raw
+        SD-card object and starts it via ``ftp://<name>``. Fork: the name ends in
+        ``.gcode.3mf``, as Bambu Studio and OrcaSlicer name it; upstream's ``.3mf``
+        is left out of the X1C's file list on its screen (no reprint from there). Raw
         G-code capable providers (PrusaLink, Moonraker/Klipper) must keep the
         sliced-file extension intact; rewriting ``foo.gcode`` to
         ``foo.gcode.3mf`` creates a bogus file and makes provider upload/start
@@ -578,7 +580,7 @@ class BackgroundDispatchService:
                 base_name = base_name[:-10]
             elif base_name.endswith(".3mf"):
                 base_name = base_name[:-4]
-            remote_filename = f"{base_name}.3mf"
+            remote_filename = f"{base_name}.gcode.3mf"
         else:
             remote_filename = filename
 
