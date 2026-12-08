@@ -207,3 +207,35 @@ async def test_many_items_deleted_at_once_all_keep_their_outcome(db_session, pri
     await db_session.commit()
     kept = (await db_session.execute(select(FarmPrintJob.outcome))).scalars().all()
     assert len(kept) == outcome.CHUNK + 20 and set(kept) == {"completed"}
+
+
+@pytest.mark.asyncio
+async def test_a_new_queue_item_with_a_deleted_items_id_is_not_the_old_jobs(db_session, printer_factory):
+    """SQLite reuses the id of the last deleted item: the old job and its events let go of it, the new job keeps it."""
+    from backend.app.farm.job_events import FarmJobEvent
+
+    printer = await printer_factory(name="A1", model="A1")
+    old_job, old_item = await queued_job(db_session, printer.id, "completed", completed_at=utc(days=30))
+    reused = old_item.id
+    db_session.add(
+        FarmJobEvent(at=utc(days=30), phase="started", message="Started", job_id=old_job.id, queue_item_id=reused)
+    )
+    await db_session.commit()
+    # Deleted outside the ORM, as an upstream bulk delete does: the old job still holds the id.
+    await db_session.execute(delete(PrintQueueItem).where(PrintQueueItem.id == reused))
+    await db_session.commit()
+
+    new_job = FarmPrintJob(component_code="C-0092", plate_ids=[2], expected_pieces=1, status="queued")
+    db_session.add(new_job)
+    await db_session.flush()
+    db_session.add(PrintQueueItem(id=reused, printer_id=printer.id, position=1, status="printing"))
+    new_job.queue_item_id = reused  # linked in the same flush as the new item, as the farm dispatch does
+    await db_session.commit()
+
+    for row in (old_job, new_job):
+        await db_session.refresh(row)
+    assert (old_job.queue_item_id, new_job.queue_item_id) == (None, reused)
+    owners = (await db_session.execute(select(FarmPrintJob.id).where(FarmPrintJob.queue_item_id == reused))).all()
+    assert owners == [(new_job.id,)]
+    events = (await db_session.execute(select(FarmJobEvent.job_id, FarmJobEvent.queue_item_id))).all()
+    assert events == [(old_job.id, None)]
