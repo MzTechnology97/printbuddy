@@ -198,6 +198,9 @@ class PrinterManager:
         # Printers we powered off ourselves (smart plug): printer_id -> until when the disconnect is expected,
         # so it sends no "printer offline" alert. Cleared when the printer is back.
         self._offline_expected: dict[int, float] = {}
+        # fork: not retried by PrinterReconnectService: disconnected by hand, or offline for too long.
+        # Any connect_printer (Reconnect, an edit, a smart plug) takes the printer out.
+        self.no_reconnect: set[int] = set()
         # Track who started the current print (Issue #206)
         self._current_print_user: dict[int, dict] = {}  # {printer_id: {"user_id": int, "username": str}}
         # Track printers awaiting plate-clear acknowledgment after a finished/failed print.
@@ -406,6 +409,7 @@ class PrinterManager:
 
     async def connect_printer(self, printer: Printer) -> bool:
         """Connect to a printer."""
+        self.no_reconnect.discard(printer.id)
         if printer.id in self._clients:
             self.disconnect_printer(printer.id, timeout=REPLACEMENT_DISCONNECT_TIMEOUT_SECONDS)
 
@@ -479,6 +483,8 @@ class PrinterManager:
             await asyncio.to_thread(client.connect)
             if callable(getattr(client, "start_websocket", None)):
                 client.start_websocket()  # fork: Moonraker pushes its status instead of being polled over HTTP
+        if printer_id in self._clients:  # fork: two connects at once (Reconnect and the worker): never two live clients
+            self.disconnect_printer(printer_id, timeout=REPLACEMENT_DISCONNECT_TIMEOUT_SECONDS)
         self._clients[printer_id] = client
         self._models[printer_id] = printer.model  # Cache model for feature detection
         self._printer_info[printer_id] = PrinterInfo(printer.name, printer.serial_number, provider)
