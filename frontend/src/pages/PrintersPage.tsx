@@ -7630,7 +7630,7 @@ function AddPrinterModal({
                 value={form.reconnect_interval_seconds ?? 30}
                 onChange={(e) => setForm({ ...form, reconnect_interval_seconds: Number(e.target.value) })}
               />
-              <p className="text-xs text-bambu-gray mt-1">Printbuddy retries active offline printers in the background, even when this page is closed. Default: 30 seconds.</p>
+              <p className="text-xs text-bambu-gray mt-1">Klipper and PrusaLink: Printbuddy retries an active offline printer in the background, even when this page is closed, and stops after 24 hours offline (Reconnect starts it again). Bambu printers reconnect by themselves. Default: 30 seconds.</p>
             </div>
             {!isHttpProvider && (
               <button
@@ -8226,7 +8226,7 @@ function EditPrinterModal({
                 value={form.reconnect_interval_seconds}
                 onChange={(e) => setForm({ ...form, reconnect_interval_seconds: Number(e.target.value) })}
               />
-              <p className="text-xs text-bambu-gray mt-1">Retries happen in Printbuddy’s backend while the printer is active, without needing this page open.</p>
+              <p className="text-xs text-bambu-gray mt-1">Klipper and PrusaLink: retries happen in Printbuddy’s backend while the printer is active, without needing this page open, and stop after 24 hours offline (Reconnect starts them again). Bambu printers reconnect by themselves.</p>
             </div>
             {saveWarning ? (
               <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 p-3 space-y-3">

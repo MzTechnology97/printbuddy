@@ -14,6 +14,7 @@ The historical upstream changelog is preserved after that section for fork/upstr
 - OctoPrint printers are configured by their OctoPrint URL only: the Add and Edit dialogs show a single "OctoPrint URL" field (``http://`` is added if missing) and the host is stored as the printer's address, so changing the URL keeps both in sync.
 
 #### Fixed
+- Klipper printers that did not answer when Printbuddy started (or when Reconnect was pressed) stayed offline until someone reconnected them, and their finished prints were only read then. They are now retried in the background at their "Offline reconnect interval", like PrusaLink printers. Retries stop after 24 hours offline, and for a printer disconnected by hand, until Reconnect is pressed.
 - Changing a printer's API URL now reconnects the printer, like changing its IP address already did.
 - Post-print SD-card cleanup no longer tries Bambu FTP for non-Bambu printers (PrusaLink, Moonraker, Elegoo, OctoPrint), which delayed print-complete handling by about 8 seconds per print.
 

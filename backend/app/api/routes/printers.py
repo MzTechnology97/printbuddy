@@ -1233,6 +1233,7 @@ async def disconnect_printer(
         raise HTTPException(404, "Printer not found")
 
     printer_manager.disconnect_printer(printer_id)
+    printer_manager.no_reconnect.add(printer_id)  # fork: the reconnect worker leaves it alone
     return {"connected": False}
 
 

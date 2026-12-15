@@ -1,4 +1,4 @@
-"""Backend retry worker for offline PrusaLink printers."""
+"""Backend retry worker for offline PrusaLink and Klipper (Moonraker) printers."""
 
 from __future__ import annotations
 
@@ -11,21 +11,28 @@ from typing import Any
 from sqlalchemy import select
 
 from backend.app.models.printer import Printer
-from backend.app.services.printer_providers.factory import normalize_provider
+from backend.app.services.printer_providers.factory import MOONRAKER_PROVIDERS, normalize_provider
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_RECONNECT_INTERVAL_SECONDS = 30
 STARTUP_RECONNECT_GRACE_SECONDS = 60
-RECOVERABLE_PROVIDER = "prusalink"
+GIVE_UP_AFTER_SECONDS = 24 * 3600
+RECOVERABLE_PROVIDERS = {"prusalink"} | MOONRAKER_PROVIDERS
 
 
 class PrinterReconnectService:
-    """Reconnect active offline PrusaLink printers without an open browser tab.
+    """Reconnect active offline PrusaLink and Klipper printers without an open browser tab.
 
-    This intentionally excludes Bambu MQTT and every other provider. Replacing
-    an existing Bambu client can block the API event loop; other providers are
-    outside the scope of this targeted recovery path.
+    A Klipper printer that does not answer when it is connected (Printbuddy started while it was off)
+    is left without a client, so nothing would ever ask it again: here it is connected again. One that
+    has a client only needs a status poll.
+
+    After ``GIVE_UP_AFTER_SECONDS`` offline the retries stop until someone presses Reconnect (or the
+    printer is edited, powered on by its plug, or Printbuddy restarts).
+
+    This intentionally excludes Bambu MQTT (paho reconnects by itself, and replacing a client can block
+    the API event loop) and every other provider.
     """
 
     def __init__(self, printer_manager: Any, session_factory: Callable[[], Any] | None) -> None:
@@ -33,6 +40,7 @@ class PrinterReconnectService:
         self._session_factory = session_factory
         self._task: asyncio.Task[None] | None = None
         self.next_attempt_at: dict[int, float] = {}
+        self.offline_since: dict[int, float] = {}
         # Initial printer connections are asynchronous. Do not immediately
         # replace a client that is still negotiating its MQTT session.
         self._reconnect_not_before = 0.0
@@ -46,13 +54,23 @@ class PrinterReconnectService:
             return DEFAULT_RECONNECT_INTERVAL_SECONDS
 
     def _needs_reconnect(self, printer: Any) -> bool:
-        if normalize_provider(getattr(printer, "provider", None)) != RECOVERABLE_PROVIDER:
+        if normalize_provider(getattr(printer, "provider", None)) not in RECOVERABLE_PROVIDERS:
             return False
 
         client = self._printer_manager.get_client(printer.id)
         if client is None:
             return True
         return not bool(getattr(getattr(client, "state", None), "connected", False))
+
+    async def _attempt(self, printer: Any) -> bool:
+        provider = normalize_provider(getattr(printer, "provider", None))
+        if provider in MOONRAKER_PROVIDERS and self._printer_manager.get_client(printer.id) is not None:
+            return self._printer_manager.is_connected(printer.id)  # polls it in a thread, the client stays
+        return await self._printer_manager.connect_printer(printer)
+
+    def _forget(self, printer_id: int) -> None:
+        self.next_attempt_at.pop(printer_id, None)
+        self.offline_since.pop(printer_id, None)
 
     async def reconnect_due_printers(self, printers: list[Any], *, now: float | None = None) -> None:
         """Attempt due active offline printers once; suitable for deterministic tests."""
@@ -61,15 +79,24 @@ class PrinterReconnectService:
             return
 
         active_ids = {printer.id for printer in printers if getattr(printer, "is_active", False)}
-        for printer_id in tuple(self.next_attempt_at):
-            if printer_id not in active_ids:
-                self.next_attempt_at.pop(printer_id, None)
+        for printer_id in {*self.next_attempt_at, *self.offline_since} - active_ids:
+            self._forget(printer_id)
 
         for printer in printers:
             if not getattr(printer, "is_active", False):
                 continue
-            if not self._needs_reconnect(printer):
-                self.next_attempt_at.pop(printer.id, None)
+            if not self._needs_reconnect(printer) or printer.id in self._printer_manager.no_reconnect:
+                self._forget(printer.id)
+                continue
+            if current - self.offline_since.setdefault(printer.id, current) >= GIVE_UP_AFTER_SECONDS:
+                logger.warning(
+                    "Printer %s (id=%s) offline for 24 hours: no more automatic reconnects, press Reconnect",
+                    printer.name,
+                    printer.id,
+                )
+                self._printer_manager.disconnect_printer(printer.id)  # its client would keep asking too
+                self._printer_manager.no_reconnect.add(printer.id)
+                self._forget(printer.id)
                 continue
             if current < self.next_attempt_at.get(printer.id, 0):
                 continue
@@ -77,7 +104,7 @@ class PrinterReconnectService:
             interval = self._interval_seconds(printer)
             self.next_attempt_at[printer.id] = current + interval
             try:
-                connected = await self._printer_manager.connect_printer(printer)
+                connected = await self._attempt(printer)
                 if connected:
                     logger.info("Recovered printer connection: %s (id=%s)", printer.name, printer.id)
                 else:
@@ -121,4 +148,5 @@ class PrinterReconnectService:
             pass
         self._task = None
         self.next_attempt_at.clear()
+        self.offline_since.clear()
         logger.info("Printer reconnect worker stopped")
