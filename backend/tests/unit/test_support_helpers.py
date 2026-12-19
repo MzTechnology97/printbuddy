@@ -59,6 +59,19 @@ class TestApplyLogLevel:
         assert logging.getLogger("httpcore").level == logging.WARNING
         assert logging.getLogger("httpx").level == logging.WARNING
         assert logging.getLogger("paho.mqtt").level == logging.WARNING
+        assert logging.getLogger("smbprotocol").level == logging.WARNING
+
+    def test_debug_mode_keeps_smbprotocol_quiet(self):
+        """smbprotocol logs every SMB request; even debug mode keeps it at WARNING."""
+        import logging
+
+        from backend.app.api.routes.support import _apply_log_level
+
+        _apply_log_level(True)
+        try:
+            assert logging.getLogger("smbprotocol").level == logging.WARNING
+        finally:
+            _apply_log_level(False)
 
 
 class TestAnonymizeMqttBroker:

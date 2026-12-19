@@ -16,6 +16,7 @@ The historical upstream changelog is preserved after that section for fork/upstr
 #### Fixed
 - Klipper printers that did not answer when Printbuddy started (or when Reconnect was pressed) stayed offline until someone reconnected them, and their finished prints were only read then. They are now retried in the background at their "Offline reconnect interval", like PrusaLink printers. Retries stop after 24 hours offline, and for a printer disconnected by hand, until Reconnect is pressed.
 - Changing a printer's API URL now reconnects the printer, like changing its IP address already did.
+- The SMB library logged every request to the NAS at INFO, several gigabytes a day in the container log; it now logs warnings and errors only, also in debug mode.
 - Post-print SD-card cleanup no longer tries Bambu FTP for non-Bambu printers (PrusaLink, Moonraker, Elegoo, OctoPrint), which delayed print-complete handling by about 8 seconds per print.
 
 #### Changed
