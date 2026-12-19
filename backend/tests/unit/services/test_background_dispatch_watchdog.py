@@ -719,3 +719,23 @@ class TestRunActiveJobMarksFailedOnRuntimeError:
         kwargs = mark_finished.await_args.kwargs
         assert kwargs["failed"] is True
         assert "did not acknowledge print command" in kwargs["message"]
+
+
+@pytest.mark.asyncio
+async def test_klipper_print_that_failed_at_once_is_acknowledged():
+    """The SV08 ACE macro errored the print before it was seen printing: a failed print, not an unanswered command."""
+    with (
+        patch(
+            "backend.app.services.background_dispatch.printer_manager.get_status",
+            MagicMock(return_value=_status("FAILED")),
+        ),
+        patch(
+            "backend.app.services.background_dispatch.printer_manager.get_client",
+            MagicMock(return_value=SimpleNamespace(start_failed=True)),
+        ),
+    ):
+        result = await BackgroundDispatchService._verify_print_response(
+            printer_id=42, printer_name="SV08", pre_state="IDLE", timeout=0.3, poll_interval=0.05
+        )
+
+    assert result is True

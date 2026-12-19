@@ -1217,6 +1217,10 @@ class BackgroundDispatchService:
                 # transitioning to PREPARE, but the subtask_id flips to our
                 # submission_id almost immediately (#1078).
                 return True
+            if getattr(printer_manager.get_client(printer_id), "start_failed", False) is True:
+                # fork: Klipper took the print and failed it at once (e.g. the ACE macro found no
+                # slot with the material); it ends as a failed print, not as an unanswered command.
+                return True
         logger.warning(
             "Printer %s (%d) did not respond to print command within %.0fs "
             "(state still %s, subtask_id still %s) — printer may need restart",

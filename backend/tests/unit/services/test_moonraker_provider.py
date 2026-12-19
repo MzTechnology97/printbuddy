@@ -1419,6 +1419,61 @@ def test_moonraker_print_ended_by_a_klipper_disconnect_is_a_failure(monkeypatch)
     assert end_with(None) == "stopped"  # no history: as before
 
 
+def _start_that_errors(monkeypatch, job: dict):
+    """An SV08 told to print a file, then pushing print_stats in error before any 'printing'."""
+    client = MoonrakerPrinterClient("http://moonraker.local:7125", printer_model="Sovol SV08")
+    client.state.state = "IDLE"
+    started: list[dict] = []
+    ended: list[dict] = []
+    asked: list[str] = []
+    client.on_print_start = started.append
+    client.on_print_complete = ended.append
+    monkeypatch.setattr(client, "request_status_update", lambda: True)
+    monkeypatch.setattr(client, "_post", lambda path, payload: {})
+    monkeypatch.setattr(client, "_get", lambda path, **kwargs: asked.append(path) or {"jobs": [job]})
+    assert client.start_print("Part__1a2b3c4d.gcode") is True
+    message = "ACE: no ready slot with the right material for T0 (ABS)"
+    client.state.state = "FAILED"
+    client.state.raw_data = {"print_stats": {"state": "error", "filename": "Part__1a2b3c4d.gcode", "message": message}}
+    client._emit_status_callbacks("IDLE")
+    return client, started, ended, asked
+
+
+def test_moonraker_print_that_errors_before_printing_is_a_failed_print(monkeypatch):
+    """The SV08 ACE macro refuses a file whose material no slot holds, before heating: a failed print."""
+    job = {"filename": "Part__1a2b3c4d.gcode", "status": "error", "start_time": time.time()}
+    client, started, ended, asked = _start_that_errors(monkeypatch, job)
+    assert (len(started), ended, client.start_failed) == (1, [], True)
+
+    client._emit_status_callbacks("FAILED")
+    assert ended == []  # too soon: the start's archive goes first
+    client._current_print_started_at -= 5
+    client._emit_status_callbacks("FAILED")
+    assert [e["status"] for e in ended] == ["failed"]
+    assert ended[0]["raw_data"]["print_stats"]["message"].startswith("ACE: no ready slot")
+
+    client._emit_status_callbacks("FAILED")  # still in error: nothing more, no more history reads
+    assert (len(started), len(ended), len(asked)) == (1, 1, 1)
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        {"filename": "Part__1a2b3c4d.gcode", "status": "error", "start_time": time.time() - 600},  # an older error
+        {"filename": "Other__9f8e7d6c.gcode", "status": "error", "start_time": time.time()},  # another file
+        {"filename": "Part__1a2b3c4d.gcode", "status": "in_progress", "start_time": time.time()},
+    ],
+)
+def test_moonraker_error_that_is_not_the_new_print_does_not_start_one(monkeypatch, job):
+    client, started, ended, asked = _start_that_errors(monkeypatch, job)
+    client._emit_status_callbacks("FAILED")  # within 2 s of the last read: history is not asked again
+    assert (started, ended, client.start_failed, len(asked)) == ([], [], False, 1)
+    client._start_check = ("Part__1a2b3c4d.gcode", time.time() - 300)  # past the window: no more reads
+    client._start_check_polled_at = 0.0
+    client._emit_status_callbacks("FAILED")
+    assert (client._start_check, len(asked)) == (None, 1)
+
+
 def test_moonraker_tuning_bed_mesh_and_versions(monkeypatch):
     client = MoonrakerPrinterClient("http://moonraker.local:7125", printer_model="Sovol Zero")
     # Shapes of real replies (values made up, matrix cut to 2x2).
