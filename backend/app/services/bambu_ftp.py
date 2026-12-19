@@ -834,6 +834,10 @@ _DOWNLOAD_GATE_WAIT_SECONDS = 30.0
 # partial-file delete.
 _TRANSFER_UNWIND_SECONDS = 60.0
 
+# An upload's cap grows with the file at this rate: an A1 on Wi-Fi takes about 170 KB/s, so a 100 MB
+# G-code needs over 10 minutes. A stalled transfer still ends at the socket timeout.
+_UPLOAD_MIN_BYTES_PER_SECOND = 64 * 1024
+
 
 @asynccontextmanager
 async def _printer_transfer(ip_address: str, wait: float | None = None):
@@ -1053,11 +1057,15 @@ async def upload_file_async(
         access_code: Printer access code
         local_path: Local file path to upload
         remote_path: Remote path on printer
-        timeout: Overall operation timeout (asyncio)
+        timeout: Overall operation timeout (asyncio); longer for a big file (``_UPLOAD_MIN_BYTES_PER_SECOND``)
         progress_callback: Optional callback for progress updates
         socket_timeout: FTP socket timeout for slow connections (e.g., A1 printers)
         printer_model: Printer model for A1-specific workarounds
     """
+    try:
+        timeout = max(timeout, Path(local_path).stat().st_size / _UPLOAD_MIN_BYTES_PER_SECOND)
+    except OSError:
+        pass  # upload_file reports the missing file
     loop = asyncio.get_event_loop()
     is_a1 = printer_model in BambuFTPClient.A1_MODELS if printer_model else False
 
