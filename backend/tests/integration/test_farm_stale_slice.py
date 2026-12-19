@@ -120,6 +120,7 @@ async def queue_check(test_engine, find_printer=None) -> list[tuple[int, int]]:
     ):
         pm.is_connected.return_value = True
         await scheduler.check_queue()
+        await scheduler.sends_done()
     return [(c.args[1].id, c.args[1].library_file_id) for c in start.await_args_list]
 
 

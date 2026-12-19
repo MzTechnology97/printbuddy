@@ -41,6 +41,8 @@ GHOST_PRINT_MODELS = frozenset({"P1P", "P1S", "A1", "A1MINI"})
 FINGERPRINT_RE = re.compile(r"__[0-9a-f]{8}(\.gcode\.3mf|\.3mf|\.gcode)$")
 _EXTENSIONS = (".gcode.3mf", ".3mf", ".gcode")
 _reusable: set[tuple[int, str]] = set()  # (printer_id, remote_path) found on the printer before upload
+# (printer_id, remote_path) -> the path the printer has the same file at, under the name before .gcode.3mf
+_reused_as: dict[tuple[int, str], str] = {}
 
 
 class FarmPrinterFile(Base):
@@ -131,12 +133,25 @@ async def check_reusable(
             "Printer %s has %s at %s bytes, not %s: sending it again", printer_id, remote_path, names[name], size
         )
         return False
-    if name in names:
-        _reusable.add((printer_id, remote_path))
-        await _record(printer_id, remote_path)  # used now: the clean-up must not take it away meanwhile
-        logger.info("Printer %s already has %s: reusing it", printer_id, remote_path)
-        return True
-    return False
+    if name not in names:
+        # Until December 2026 Bambu files were sent as ``.3mf``: one of those, at this very size, is the same file.
+        # Not on an X1: its screen lists only ``.gcode.3mf`` files for a reprint, so it gets the new name.
+        old = name.removesuffix(".gcode.3mf") + ".3mf"
+        x1 = (model or "").upper().replace(" ", "").startswith("X1")
+        if not name.endswith(".gcode.3mf") or x1 or size is None or names.get(old) != size:
+            return False
+        _reused_as[(printer_id, remote_path)] = remote_path[: -len(name)] + old
+        remote_path = _reused_as[(printer_id, remote_path)]
+    _reusable.add((printer_id, remote_path))
+    await _record(printer_id, remote_path)  # used now: the clean-up must not take it away meanwhile
+    logger.info("Printer %s already has %s: reusing it", printer_id, remote_path)
+    return True
+
+
+def reused_path(printer_id: int, remote_path: str) -> str:
+    """The path to start: the one the printer has this file at, when ``check_reusable`` found it under the old
+    ``.3mf`` name, otherwise ``remote_path``."""
+    return _reused_as.pop((printer_id, remote_path), remote_path)
 
 
 def ghost_print_risk(model: str | None) -> bool:

@@ -65,6 +65,32 @@ async def test_a_file_cut_short_on_the_printer_is_sent_again(async_client, db_se
 
 
 @pytest.mark.asyncio
+async def test_a_file_sent_under_the_old_3mf_name_is_reused(async_client, db_session):
+    """Bambu files used to go as ``.3mf``: the same fingerprint at the same size is the same file, started by
+    its old name, except on an X1 (its screen lists only ``.gcode.3mf`` files for a reprint)."""
+
+    async def names(*args):
+        return {"Sopra__1a2b3c4d.3mf": 75976370}
+
+    with (
+        patch.object(printer_files, "_list_names", names),
+        patch("backend.app.core.database.async_session", _session_factory(db_session)),
+    ):
+        check = printer_files.check_reusable
+        new = "/Sopra__1a2b3c4d.gcode.3mf"
+        assert await check(1, "bambu", "ip", "code", new, "A1", 75976370) is True
+        assert printer_files.reused_path(1, new) == "/Sopra__1a2b3c4d.3mf"
+        assert await printer_files.before_upload(1, "/Sopra__1a2b3c4d.3mf") is True
+        assert printer_files.reused_path(1, new) == new  # once
+
+        assert await check(1, "bambu", "ip", "code", new, "A1", 1000) is False  # another size
+        assert await check(2, "bambu", "ip", "code", new, "X1C", 75976370) is False
+        assert await check(1, "bambu", "ip", "code", new, "A1", None) is False
+    assert printer_files.reused_path(1, new) == new and printer_files.reused_path(2, new) == new
+    printer_files._reusable.clear()
+
+
+@pytest.mark.asyncio
 async def test_cleanup_deletes_only_old_files_on_idle_printers(db_session, printer_factory):
     idle = await printer_factory(name="A1 uno", model="A1")
     busy = await printer_factory(name="A1 due", model="A1")

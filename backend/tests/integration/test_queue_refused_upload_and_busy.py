@@ -21,15 +21,20 @@ async def _same_name(name, path):
     return name
 
 
-async def run_queue(test_engine, scheduler, *, refusing=(), states=None, started=True):
+async def run_queue(test_engine, scheduler, *, refusing=(), states=None, started=True, slow=None, printing=()):
     """One real ``check_queue`` and ``_start_print``: printers idle and connected, uploads to ``refusing`` fail.
 
-    Returns (printer ids the upload was tried on, the notification stub).
+    ``slow``: printer id -> an event its upload waits for. ``printing``: printers that start another print
+    during the upload. Returns (printer ids the upload was tried on, the notification stub).
     """
     tried: list[int] = []
 
     async def upload(**kwargs):
         tried.append(kwargs["printer_id"])
+        if kwargs["printer_id"] in (slow or {}):
+            await slow[kwargs["printer_id"]].wait()
+        if kwargs["printer_id"] in printing:
+            raise ps.PrinterStartedAnotherPrint("started another print (RUNNING) during the upload")
         return kwargs["printer_id"] not in refusing
 
     sessions = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
@@ -60,6 +65,7 @@ async def run_queue(test_engine, scheduler, *, refusing=(), states=None, started
         for name in ("on_queue_job_failed", "on_queue_job_started", "on_queue_job_waiting", "on_queue_job_assigned"):
             setattr(notify, name, AsyncMock())
         await scheduler.check_queue()
+        await scheduler.sends_done()
     return tried, notify
 
 
@@ -383,3 +389,76 @@ async def test_farm_does_not_place_a_job_on_a_printer_refusing_uploads(async_cli
 
 
 from backend.tests.integration.test_farm_jobs import farm  # noqa: E402, F401  the farm fixture
+
+
+# ---------------------------------------------------------------- slow uploads (fork)
+
+
+@pytest.mark.asyncio
+async def test_a_slow_upload_does_not_hold_the_queue_of_the_other_printers(db_session, test_engine, queue):
+    """An A1 printing took a 76 MB file at a few KB/s: the queue of every printer waited over an hour."""
+    scheduler = PrintScheduler()
+    release = asyncio.Event()
+    tick = asyncio.create_task(run_queue(test_engine, scheduler, slow={queue.a.id: release}))
+    for _ in range(300):  # B's job is sent while A's upload goes on
+        await asyncio.sleep(0.01)
+        if (await statuses(db_session, queue.items))[3] == "printing":
+            break
+    assert await statuses(db_session, queue.items) == ["pending", "pending", "pending", "printing"]
+    assert scheduler._sending == {queue.a.id: queue.items[0].id}  # A gets no second job meanwhile
+
+    release.set()
+    tried, _ = await tick
+    assert sorted(tried) == sorted([queue.a.id, queue.b.id])
+    assert await statuses(db_session, queue.items) == ["printing", "pending", "pending", "printing"]
+    assert scheduler._sending == {}
+
+
+@pytest.mark.asyncio
+async def test_a_printer_that_starts_another_print_during_the_upload_keeps_the_job(db_session, test_engine, queue):
+    scheduler = PrintScheduler()
+    tried, notify = await run_queue(test_engine, scheduler, printing={queue.a.id})
+    first = queue.items[0]
+    assert await statuses(db_session, queue.items) == ["pending", "pending", "pending", "printing"]
+    # Queued as before: no refusal, no backoff, no waiting reason; the printer is busy, so the queue waits for it.
+    assert (first.dispatching_at, first.waiting_reason, first.error_message) == (None, None, None)
+    assert not scheduler.printers_refusing_uploads() and queue.a.id not in scheduler._upload_refusals
+    notify.on_queue_job_waiting.assert_not_awaited()
+    notify.on_queue_job_failed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_upload_stops_once_the_printer_prints_something_else(tmp_path):
+    status = SimpleNamespace(state="IDLE")
+    sent: list[str] = []
+
+    async def upload_file_async(ip, code, path, remote, *, progress_callback, **kwargs):
+        sent.append(remote)
+        progress_callback(1, 10)  # still idle: goes on
+        status.state = "RUNNING"  # a print started from the slicer
+        progress_callback(2, 10)
+        return True
+
+    with (
+        patch.object(ps, "upload_file_async", upload_file_async),
+        patch.object(ps, "printer_manager") as pm,
+        patch.object(ps.farm_printer_files, "before_upload", AsyncMock(return_value=False)),
+    ):
+        pm.get_status.return_value = status
+        with pytest.raises(ps.PrinterStartedAnotherPrint):
+            await PrintScheduler()._upload_file_for_provider(
+                printer_id=5,
+                provider="bambu",
+                printer_name="A1 due",
+                printer_ip="192.0.2.1",
+                printer_access_code="x",
+                file_path=tmp_path / "part.gcode.3mf",
+                remote_path="/part__1a2b3c4d.gcode.3mf",
+                printer_model="A1",
+                ftp_retry_enabled=True,
+                ftp_retry_count=3,
+                ftp_retry_delay=0,
+                ftp_timeout=10,
+                operation_name="Upload print to A1 due",
+            )
+    assert sent == ["/part__1a2b3c4d.gcode.3mf"]  # not tried again
