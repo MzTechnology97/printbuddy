@@ -388,9 +388,6 @@ async def test_farm_does_not_place_a_job_on_a_printer_refusing_uploads(async_cli
     assert (await db_session.get(FarmPrintJob, job["id"])).printer_id == a1_two
 
 
-from backend.tests.integration.test_farm_jobs import farm  # noqa: E402, F401  the farm fixture
-
-
 # ---------------------------------------------------------------- slow uploads (fork)
 
 
@@ -462,3 +459,6 @@ async def test_the_upload_stops_once_the_printer_prints_something_else(tmp_path)
                 operation_name="Upload print to A1 due",
             )
     assert sent == ["/part__1a2b3c4d.gcode.3mf"]  # not tried again
+
+
+from backend.tests.integration.test_farm_jobs import farm  # noqa: E402, F401  the farm fixture

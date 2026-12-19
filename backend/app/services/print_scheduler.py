@@ -214,6 +214,7 @@ class PrintScheduler:
                     return
                 await self._start_print(db, item)
                 self.preheat.finished(printer_id, sent=item.status == "printing")
+                await self.preheat._store(db)  # after the tick's own store: a restart must not find it
                 if any_printer and item.status == "pending":
                     # Not sent: the printer turned busy or refused the file. Back to the pool, so another
                     # printer of the model can take it; a mapping worked out for this printer goes too.
@@ -616,7 +617,9 @@ class PrintScheduler:
                         busy_printers.add(printer_id)
                         if await self.preheat.ready(self, db, item):
                             await db.commit()
-                            self._send(item.id, printer_id, any_printer=True, mapping_computed_here=mapping_computed_here)
+                            self._send(
+                                item.id, printer_id, any_printer=True, mapping_computed_here=mapping_computed_here
+                            )
                         elif item.status == "pending":
                             # Preheating: back to the pool (it keeps its printer, ``preheat.printer_of``); a
                             # mapping worked out for this printer goes too. Not sent: the same, in _send_item.
@@ -644,7 +647,7 @@ class PrintScheduler:
                                     other.been_jumped = True
                             await db.commit()
 
-            await self.preheat.sweep(db, items)
+            await self.preheat.sweep(db, items, self._sending)
 
             # Log summary of skip reasons (helps diagnose why queue items aren't starting)
             if skip_reasons:
