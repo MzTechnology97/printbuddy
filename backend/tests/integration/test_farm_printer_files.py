@@ -46,6 +46,25 @@ async def test_reuse_only_when_the_printer_lists_the_file(async_client, db_sessi
 
 
 @pytest.mark.asyncio
+async def test_a_file_cut_short_on_the_printer_is_sent_again(async_client, db_session):
+    """A broken upload leaves the fingerprinted name at 0 bytes or cut off: only the right size is reused."""
+
+    async def names(*args):
+        return {"Sopra__1a2b3c4d.3mf": 47955968, "Sotto__2b3c4d5e.3mf": 0, "Lato__3c4d5e6f.3mf": None}
+
+    with (
+        patch.object(printer_files, "_list_names", names),
+        patch("backend.app.core.database.async_session", _session_factory(db_session)),
+    ):
+        check = printer_files.check_reusable
+        assert await check(1, "bambu", "ip", "code", "/Sopra__1a2b3c4d.3mf", "A1", 106027560) is False
+        assert await check(1, "bambu", "ip", "code", "/Sotto__2b3c4d5e.3mf", "A1", 4553658) is False
+        assert await check(1, "bambu", "ip", "code", "/Sopra__1a2b3c4d.3mf", "A1", 47955968) is True
+        assert await check(1, "bambu", "ip", "code", "/Lato__3c4d5e6f.3mf", "A1", 1000) is True  # size not listed
+    printer_files._reusable.clear()
+
+
+@pytest.mark.asyncio
 async def test_cleanup_deletes_only_old_files_on_idle_printers(db_session, printer_factory):
     idle = await printer_factory(name="A1 uno", model="A1")
     busy = await printer_factory(name="A1 due", model="A1")

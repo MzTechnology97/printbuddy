@@ -81,7 +81,10 @@ async def fingerprint(remote_filename: str, file_path: Path) -> str:
     return with_fingerprint(remote_filename, data)
 
 
-async def _list_names(printer_id: int, provider: str, ip: str, access_code: str, model: str | None) -> set[str]:
+async def _list_names(
+    printer_id: int, provider: str, ip: str, access_code: str, model: str | None
+) -> dict[str, int | None]:
+    """The file names at the printer's root and their sizes (None when the printer gives none)."""
     if provider == "bambu":
         from backend.app.services.bambu_ftp import list_files_async
 
@@ -91,19 +94,30 @@ async def _list_names(printer_id: int, provider: str, ip: str, access_code: str,
 
         client = printer_manager.get_client(printer_id)
         if client is None or not hasattr(client, "list_files"):
-            return set()
+            return {}
         entries = await asyncio.to_thread(client.list_files, "/")
-    names = set()
+    names: dict[str, int | None] = {}
     for e in entries or []:
         name = str(e.get("name") or e.get("path") or e.get("filename") or "")
-        names.add(name.rsplit("/", 1)[-1])
+        size = e.get("size")
+        names[name.rsplit("/", 1)[-1]] = size if isinstance(size, int) and not isinstance(size, bool) else None
     return names
 
 
 async def check_reusable(
-    printer_id: int, provider: str, ip: str, access_code: str, remote_path: str, model: str | None
+    printer_id: int,
+    provider: str,
+    ip: str,
+    access_code: str,
+    remote_path: str,
+    model: str | None,
+    size: int | None = None,
 ) -> bool:
-    """True when the printer already has this fingerprinted file (the delete before upload is then skipped)."""
+    """True when the printer already has this fingerprinted file (the delete before upload is then skipped).
+
+    ``size``: the bytes about to be sent. A file the printer lists at another size is what a broken upload
+    left behind (cut off, or 0 bytes): it is sent again.
+    """
     if not FINGERPRINT_RE.search(remote_path):
         return False
     try:
@@ -111,7 +125,13 @@ async def check_reusable(
     except Exception as exc:  # listing is an optimisation: on any error upload as upstream does
         logger.debug("Printer %s: file list failed, uploading %s: %s", printer_id, remote_path, exc)
         return False
-    if remote_path.rsplit("/", 1)[-1] in names:
+    name = remote_path.rsplit("/", 1)[-1]
+    if name in names and size is not None and names[name] is not None and names[name] != size:
+        logger.warning(
+            "Printer %s has %s at %s bytes, not %s: sending it again", printer_id, remote_path, names[name], size
+        )
+        return False
+    if name in names:
         _reusable.add((printer_id, remote_path))
         await _record(printer_id, remote_path)  # used now: the clean-up must not take it away meanwhile
         logger.info("Printer %s already has %s: reusing it", printer_id, remote_path)
@@ -204,7 +224,7 @@ async def _busy_printers(db: AsyncSession) -> set[int]:
     return {pid for (pid,) in rows if pid is not None}
 
 
-async def _listing(printer, provider: str) -> set[str] | None:
+async def _listing(printer, provider: str) -> dict[str, int | None] | None:
     """The file names at the printer's root; None when it can't be listed now (offline, no support, error)."""
     if provider != "bambu":
         from backend.app.services.printer_manager import printer_manager
@@ -247,7 +267,7 @@ async def cleanup(db: AsyncSession) -> int:
 
     cutoff = _now() - timedelta(days=await keep_days(db))
     old = (await db.execute(select(FarmPrinterFile).where(FarmPrinterFile.last_used_at < cutoff))).scalars().all()
-    listed: dict[int, set[str] | None] = {}
+    listed: dict[int, dict[str, int | None] | None] = {}
     deleted = 0
     for row in old:
         printer = await db.get(Printer, row.printer_id)
