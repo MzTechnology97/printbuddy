@@ -2070,10 +2070,12 @@ class PrintScheduler:
         remote_path: str,
         printer_model: str | None,
         ftp_timeout: float | int,
+        size: int | None = None,
     ) -> None:
-        # fork: the printer already has this fingerprinted file, so it is neither deleted nor uploaded again.
+        # fork: the printer already has this fingerprinted file, at this size, so it is neither deleted nor
+        # uploaded again.
         if await farm_printer_files.check_reusable(
-            printer_id, provider, printer_ip, printer_access_code, remote_path, printer_model
+            printer_id, provider, printer_ip, printer_access_code, remote_path, printer_model, size
         ):
             return None
         if provider == "bambu":
@@ -2352,6 +2354,8 @@ class PrintScheduler:
                 remote_path=remote_path,
                 ftp_timeout=ftp_timeout,
                 printer_model=printer.model,
+                # Bambu gets this very file; Klipper gets G-code taken out of it, of another size
+                size=file_path.stat().st_size if provider == "bambu" and file_path and file_path.exists() else None,
             )
             logger.debug("Queue item %s: Delete result: %s", item.id, delete_result)
         except Exception as e:
