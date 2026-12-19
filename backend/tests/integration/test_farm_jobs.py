@@ -428,6 +428,7 @@ async def test_dual_nozzle_slots_pick_each_filaments_nozzle(async_client, db_ses
 
     monkeypatch.setattr(service, "_free_nozzle", free)
     monkeypatch.setattr(service, "unsliced_plate_filaments", slots)
+    monkeypatch.setattr(service, "plate_filaments", slots)  # its slice prints both
 
     def job(mapping):
         return {
@@ -466,6 +467,19 @@ async def test_dual_nozzle_slots_pick_each_filaments_nozzle(async_client, db_ses
     farm["slicing"].clear()
     await service.dispatch_once(db_session)
     assert ("A1", "Nero", "*=1") in farm["slicing"]
+
+    # Supports on filament 2 but none in the plate's slice: the dialog lists filament 1 alone, and filament 2 needs
+    # no slot (it keeps its own nozzle). A filament the slice prints still needs one.
+    async def printed(db, plate, color):
+        return [{"slot_id": 1, "type": "PETG", "color": "#161616"}]
+
+    monkeypatch.setattr(service, "plate_filaments", printed)
+    r = await async_client.post(f"{API}/jobs", json={"jobs": [job([1])]})
+    assert r.status_code == 200, r.text
+    alone = await db_session.get(FarmPrintJob, r.json()[0]["id"])
+    await db_session.refresh(alone)
+    assert alone.queue_options["nozzles"] == "1=1"
+    assert (await async_client.post(f"{API}/jobs", json={"jobs": [job([-1, 128])]})).status_code == 422
 
 
 @pytest.mark.asyncio
@@ -533,6 +547,25 @@ async def test_job_waits_without_a_tray_of_the_component_colour(async_client, db
     assert await service.dispatch_once(db_session) == 1
     item = (await db_session.execute(select(PrintQueueItem))).scalar_one()
     assert (json.loads(item.ams_mapping), item.manual_start) == ([-1, -1, 2], False)
+
+
+@pytest.mark.asyncio
+async def test_ignore_colour_takes_the_material_in_any_colour(async_client, db_session, farm, monkeypatch):
+    """Asked in Accoda: a tray of the plate's material is enough, the nearest colour first; the material still counts."""
+    monkeypatch.setattr(service, "extract_filament_requirements", lambda path, plate: [{"slot_id": 3, "type": "PLA"}])
+    farm["snapshot"][0]["loaded"] = [{"type": "PETG", "color": "161616"}, {"type": "PLA", "color": "ffc800"}]
+    farm["snapshot"][1]["idle"] = False
+    plain = {"component_code": farm["code"], "plate_ids": farm["plates"]}
+    r = await async_client.post(f"{API}/jobs", json={"jobs": [plain]})
+    assert await service.dispatch_once(db_session) == 0  # no black PLA, and the black PETG is the wrong material
+    await async_client.delete(f"{API}/jobs/{r.json()[0]['id']}")
+
+    r = await async_client.post(f"{API}/jobs", json={"jobs": [{**plain, "ignore_colour": True}]})
+    assert r.status_code == 200, r.text
+    assert (await db_session.get(FarmPrintJob, r.json()[0]["id"])).queue_options == {"ignore_colour": True}
+    assert await service.dispatch_once(db_session) == 1
+    item = (await db_session.execute(select(PrintQueueItem))).scalar_one()
+    assert (json.loads(item.ams_mapping), item.manual_start) == ([-1, -1, 1], False)  # the yellow PLA
 
 
 @pytest.mark.asyncio

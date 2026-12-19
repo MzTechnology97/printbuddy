@@ -358,6 +358,18 @@ describe('PrintPlanPage', () => {
     await waitFor(() => expect(createdJobs).toEqual({ jobs: [{ component_code: 'C-0121', plate_ids: [2] }] }));
   });
 
+  it('sends the job with the colour ignored when asked', async () => {
+    const user = userEvent.setup();
+    render(<AccodaSummary components={[plan.components[0]]} byHand onClose={() => undefined} onDone={() => undefined} />);
+    const dialog = await screen.findByRole('dialog', { name: 'Queue: summary' });
+    await user.selectOptions(within(dialog).getByLabelText('Filter by 3MF'), 'Stampa 3D/Truffle/P1S-truffle.3mf');
+    await user.click(within(dialog).getByRole('checkbox', { name: /Ignore the colour/ }));
+    await user.click(within(dialog).getByRole('button', { name: 'Confirm and queue 1 print' }));
+    await waitFor(() =>
+      expect(createdJobs).toEqual({ jobs: [{ component_code: 'C-0121', plate_ids: [2], ignore_colour: true }] }),
+    );
+  });
+
   it('picks a plate with a click, sends it without the spool and marks the plate clear', async () => {
     let cleared: string | undefined;
     server.use(

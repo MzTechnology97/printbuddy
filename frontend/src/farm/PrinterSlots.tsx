@@ -47,11 +47,12 @@ function Loaded({ printerId }: { printerId: number }) {
 }
 
 /** Upstream's slot mapping for this plate on this printer; reports the AMS mapping when slots were chosen by hand. */
-export function PrinterSlots({ printerId, plateId, plateLabel, color, colorHex, mappings, onMappings, onAmsMapping }: {
+export function PrinterSlots({ printerId, plateId, plateLabel, color, colorHex, anyColour, mappings, onMappings, onAmsMapping }: {
   printerId: number;
   plateId: number;
   color: string | null; // the component's colour: its slice of the plate
   colorHex: string | null; // which the automatic proposal looks for
+  anyColour?: boolean; // "ignore the colour": the proposal takes the material's nearest colour, however far
   plateLabel: string;
   mappings: Record<number, number>;
   onMappings: (m: Record<number, number>) => void;
@@ -66,7 +67,7 @@ export function PrinterSlots({ printerId, plateId, plateLabel, color, colorHex, 
   const assignments = useQuery({ queryKey: ['spool-assignments', printerId], queryFn: () => api.getAssignments(printerId) });
   const settings = useQuery({ queryKey: ['settings'], queryFn: api.getSettings });
   const plan = useQuery({ queryKey: ['farm', 'plan-settings'], queryFn: farmApi.getPlanSettings });
-  const tolerance = plan.data?.tolerance ?? 80;
+  const tolerance = anyColour ? Infinity : plan.data?.tolerance ?? 80;
   // The filaments the sliced plate uses, wanted in the component's colour (one 3MF serves every variant). The farm
   // says which slot is that colour, with its tolerance and by material type, as dispatch maps it; upstream then
   // gets that slot's own colour and proposes it as a match. No such slot: the component's colour, and its warning.

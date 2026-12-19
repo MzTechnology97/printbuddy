@@ -445,6 +445,7 @@ export function AccodaSummary({ components, onClose, onDone, byHand = false, not
   const [schedule, setSchedule] = useState<ScheduleOptions>(DEFAULT_SCHEDULE_OPTIONS);
   const [forceSlice, setForceSlice] = useState(false);
   const [ignoreSpool, setIgnoreSpool] = useState<Record<string, boolean>>({}); // component -> sent without the spool check
+  const [ignoreColour, setIgnoreColour] = useState<Record<string, boolean>>({}); // component -> slots by material alone
   const [confirmIgnore, setConfirmIgnore] = useState<{ code: string; printer: string } | null>(null);
   const [filters, setFilters] = useState<Record<string, PlateFilters>>({}); // component -> what its plates are narrowed to
   const byPrinter = (c: FarmPlanComponent) =>
@@ -453,12 +454,14 @@ export function AccodaSummary({ components, onClose, onDone, byHand = false, not
   const platesFor = (c: FarmPlanComponent) => byPrinter(c).filter((p) => matches(p, filters[c.code] || {}));
   // Automatic on a chosen printer: only the plates whose material and colour it has loaded now (unless sent
   // anyway). None: nothing is queued until a plate is picked, the spool loaded or "send anyway" ticked.
-  const loadedOn = (p: FarmPlanPlate, printerId: number) => {
+  const loadedOn = (p: FarmPlanPlate, printerId: number, colourFree = false) => {
     const fit = p.printers.find((pr) => pr.id === printerId);
-    return !!fit && fit.material_ok !== false && fit.color_ok !== false;
+    return !!fit && fit.material_ok !== false && (colourFree || fit.color_ok !== false);
   };
   const autoPlates = (c: FarmPlanComponent) =>
-    chosen[c.code] && !ignoreSpool[c.code] ? platesFor(c).filter((p) => loadedOn(p, chosen[c.code])) : platesFor(c);
+    chosen[c.code] && !ignoreSpool[c.code]
+      ? platesFor(c).filter((p) => loadedOn(p, chosen[c.code], !!ignoreColour[c.code]))
+      : platesFor(c);
   const blocked = (c: FarmPlanComponent) => !chosenPlate[c.code] && autoPlates(c).length === 0;
   const [showAll, setShowAll] = useState<Record<string, boolean>>({}); // component -> the plates that don't fit too
   // The plate the slots are chosen for: the one picked, else the proposed one (then pinned to it).
@@ -499,6 +502,7 @@ export function AccodaSummary({ components, onClose, onDone, byHand = false, not
             gcode_injection: schedule.gcodeInjection || undefined,
             force_slice: forceSlice || undefined,
             ignore_spool: (chosen[c.code] && ignoreSpool[c.code]) || undefined,
+            ignore_colour: ignoreColour[c.code] || undefined,
           };
         }),
       ),
@@ -600,6 +604,14 @@ export function AccodaSummary({ components, onClose, onDone, byHand = false, not
                           name={printers.find((pr) => pr.id === chosen[c.code])?.name ?? ''} />
                       </>
                     ) : null}
+                    <label className="flex items-start gap-2 text-sm text-white">
+                      <input type="checkbox" className="mt-1" checked={!!ignoreColour[c.code]}
+                        onChange={(e) => setIgnoreColour({ ...ignoreColour, [c.code]: e.target.checked })} />
+                      <span>
+                        {t('farm.jobs.ignoreColour')}
+                        <span className="block text-xs text-bambu-gray">{t('farm.jobs.ignoreColourHint')}</span>
+                      </span>
+                    </label>
                     <PlateFilterBar plates={byPrinter(c)} value={filters[c.code] || {}}
                       onChange={(f) => {
                         setFilters({ ...filters, [c.code]: f });
@@ -630,7 +642,7 @@ export function AccodaSummary({ components, onClose, onDone, byHand = false, not
                     </label>
                     {chosen[c.code] && plate ? (
                       <PrinterSlots key={`${chosen[c.code]}-${plate.plate_id}`} printerId={chosen[c.code]}
-                        plateId={plate.plate_id} color={c.color} colorHex={c.color_hex}
+                        plateId={plate.plate_id} color={c.color} colorHex={c.color_hex} anyColour={!!ignoreColour[c.code]}
                         plateLabel={`${fileName(plate.file)} · ${t('farm.plates.plate', { index: plate.plate })}`}
                         mappings={slots[c.code] || {}}
                         onMappings={(m) => setSlots((prev) => ({ ...prev, [c.code]: m }))}

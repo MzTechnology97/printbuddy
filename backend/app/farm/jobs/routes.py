@@ -41,6 +41,8 @@ class JobIn(BaseModel):
     force_slice: bool = False  # slice its plates again from the 3MF on the NAS before it is queued
     # a chosen printer gets it even without the colour loaded, and it starts by itself when the printer is free
     ignore_spool: bool = False
+    # the slots are matched by material alone: a colour other than the component's or the 3MF's doesn't stop it
+    ignore_colour: bool = False
 
 
 class JobsIn(BaseModel):

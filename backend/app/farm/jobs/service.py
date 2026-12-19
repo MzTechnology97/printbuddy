@@ -29,6 +29,7 @@ import functools
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -78,7 +79,14 @@ CLEANUP_EVERY_SECONDS = 24 * 3600  # old queue files on the printers
 RESLICE_AFTER_SECONDS = 30 * 60  # a failed slice is tried again after this
 ACTIVE_QUEUE = ("pending", "printing")
 EXTRACTED_VERSION = 2  # 2: with the plate's preview and layer info; older extractions are redone
-QUEUE_FLAGS = ("manual_start", "require_previous_success", "auto_off_after", "gcode_injection", "ignore_spool")
+QUEUE_FLAGS = (
+    "manual_start",
+    "require_previous_success",
+    "auto_off_after",
+    "gcode_injection",
+    "ignore_spool",
+    "ignore_colour",
+)
 USED_COLORS_KEY = "farm_used_colors"  # in a print's archive extra_data: {colour: samples taken while printing}
 SURE_SAMPLES = 10  # a colour picks between components only after 5 minutes of samples...
 SURE_SHARE = 0.9  # ...nearly all of them that colour
@@ -301,10 +309,16 @@ async def _slot_nozzles(
     if not rows:
         raise HTTPException(422, "The plate's filaments can't be read now: its slots can't pick the nozzles")
     trays = {t.get("global_tray_id"): t.get("extruder_id") for t in _loaded_trays(printer_id)}
+    # The print dialog lists the filaments of the slice when there is one: a filament it doesn't print (a support
+    # filament with no supports generated) gets no slot and keeps its map (``force_nozzle``). Should the new slice
+    # print it after all, dispatch finds it without a slot and says so (``_unmapped``).
+    printed = {row["slot_id"] for row in await plate_filaments(db, plate, color) or []}
     choice = {}
     for row in rows:
         slot = row["slot_id"]
         tray = mapping[slot - 1] if 0 < slot <= len(mapping) else -1
+        if tray < 0 and printed and slot not in printed:
+            continue
         if tray < 0:
             raise HTTPException(422, f"Choose a slot for filament {slot}: its nozzle is the one it is sliced for")
         if trays.get(tray) is None:
@@ -752,7 +766,7 @@ async def _await_reslice(db: AsyncSession, project_id: int, state: FarmLibraryFi
     return WAIT_RESLICE_FAILED  # failed, or skipped (e.g. excluded): asked again after a while
 
 
-def _matching_spool(printer: dict, materials: list[str], color_hex: str, tolerance: int) -> dict | None:
+def _matching_spool(printer: dict, materials: list[str], color_hex: str, tolerance: float) -> dict | None:
     wanted = {_canonical_filament_type(m) for m in materials if m}
     spools = [
         f
@@ -995,7 +1009,7 @@ async def _printed_pieces(db: AsyncSession, job: FarmPrintJob, excluded: list[st
     return max(planned - (full - _pieces(left, comp, own)), 0) if full else None
 
 
-def _slot_mapping(used: list[dict], trays: list[dict], color_hex: str, tolerance: int) -> list[int] | None:
+def _slot_mapping(used: list[dict], trays: list[dict], color_hex: str, tolerance: float) -> list[int] | None:
     """Each filament the plate uses on a tray of the component's colour and a compatible material, the others
     -1 (position = slot_id - 1, as upstream's ``ams_mapping``); None when one of them has no such tray."""
 
@@ -1059,6 +1073,8 @@ async def dispatch_once(db: AsyncSession) -> int:
             job.note = f"Starts at {start_at:%Y-%m-%d %H:%M} UTC"
             continue
         mapped = options.get("ams_mapping")  # slots chosen by hand: no spool check, nothing forced
+        # ignore_colour (asked in Accoda): any loaded colour fits, the nearest one first; the material still counts
+        tolerance = math.inf if options.get("ignore_colour") else config["tolerance"]
         nozzle = variants.job_nozzles(options)  # the chosen slots' nozzles: only a slice forced onto them is printed
         reasons = []
         placed = False
@@ -1108,9 +1124,9 @@ async def dispatch_once(db: AsyncSession) -> int:
                     spool = None  # a spool of that colour, when the slots can't be mapped
                     if not (unreadable or mapped):
                         if slots and not printer.get("by_hand"):
-                            auto = _slot_mapping(slots, _loaded_trays(printer["id"]), color_hex, config["tolerance"])
+                            auto = _slot_mapping(slots, _loaded_trays(printer["id"]), color_hex, tolerance)
                         else:  # no slice_info, or a spool set by hand on a Klipper: the colour check only
-                            spool = _matching_spool(printer, plate.materials or [], color_hex, config["tolerance"])
+                            spool = _matching_spool(printer, plate.materials or [], color_hex, tolerance)
                     loaded = bool(mapped or auto or spool)
                     # ignore_spool (asked in Accoda for a chosen printer): sent and started like a fitting one
                     overridden = not loaded and bool(options.get("ignore_spool") and job.printer_id)
