@@ -146,6 +146,16 @@ async def test_timed_out_upload_is_stopped_before_the_printer_is_handed_on(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_big_upload_gets_more_time_than_the_cap(tmp_path, monkeypatch):
+    """A 100 MB G-code over an A1's Wi-Fi outlasts the flat 600 s: the cap grows with the file."""
+    monkeypatch.setattr(bambu_ftp, "_UPLOAD_MIN_BYTES_PER_SECOND", 10)
+    FakeClient.transfer_seconds = 0.3
+    local = tmp_path / "big.3mf"
+    local.write_bytes(b"x" * 8)  # 0.8 s at 10 B/s
+    assert await bambu_ftp.upload_file_async("printer-a.test", "code", local, "/big.3mf", timeout=0.1) is True
+
+
+@pytest.mark.asyncio
 async def test_try_paths_has_an_overall_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(bambu_ftp, "_TRANSFER_UNWIND_SECONDS", 0.05)
     FakeClient.transfer_seconds = 1.0
