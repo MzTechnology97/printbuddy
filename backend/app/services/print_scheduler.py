@@ -2034,8 +2034,10 @@ class PrintScheduler:
     def _remote_filename_for_provider(filename: str, provider: str) -> str:
         """Build the printer-side filename using provider-specific rules.
 
-        Bambu queue dispatch historically uploads a 3MF object and starts it by
-        name, so ``*.gcode.3mf`` is rewritten to ``*.3mf``. Moonraker/Klipper
+        Bambu queue dispatch uploads a sliced 3MF and starts it by name. Fork: it is
+        named ``*.gcode.3mf``, as Bambu Studio and OrcaSlicer name what they send:
+        upstream's ``*.3mf`` is left out of the X1C's file list on its screen, so it
+        could not be reprinted from there. Moonraker/Klipper
         providers must keep raw G-code filenames intact; rewriting
         ``Cube.gcode`` to ``Cube.gcode.3mf`` creates a bogus printer-side file
         and makes queued K-series jobs fail while manual starts still work.
@@ -2046,7 +2048,7 @@ class PrintScheduler:
                 base_name = base_name[:-10]
             elif base_name.endswith(".3mf"):
                 base_name = base_name[:-4]
-            remote_filename = f"{base_name}.3mf"
+            remote_filename = f"{base_name}.gcode.3mf"
         else:
             remote_filename = filename
         return remote_filename.replace(" ", "_")
