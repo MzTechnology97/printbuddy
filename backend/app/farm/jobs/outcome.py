@@ -6,6 +6,10 @@ printer and the archive (its printed pieces are already on it). ``/farm/jobs`` a
 once the item is gone, so Seller Hub's batches to check never vanish.
 
 Every ORM delete goes through ``before_flush``; a bulk SQL delete must call ``keep_outcomes`` before it.
+
+The job keeps the deleted item's id, but SQLite gives that id again to the next item once the last ones are
+gone (``print_queue`` has no AUTOINCREMENT): a new item lets go of the old jobs and events still holding its
+id (``after_insert``), so it is never shown, nor its print counted, as an older job's.
 """
 
 from __future__ import annotations
@@ -14,10 +18,11 @@ import logging
 import re
 from datetime import datetime, timezone
 
-from sqlalchemy import event, select
+from sqlalchemy import event, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
+from backend.app.farm.job_events import FarmJobEvent
 from backend.app.farm.jobs.models import FarmPrintJob
 from backend.app.models.print_queue import PrintQueueItem
 
@@ -52,6 +57,30 @@ def _before_flush(session: Session, flush_context, instances) -> None:
             chunk = ids[start : start + CHUNK]
             for job in session.execute(select(FarmPrintJob).where(FarmPrintJob.queue_item_id.in_(chunk))).scalars():
                 _keep(job, items[job.queue_item_id])
+
+
+@event.listens_for(PrintQueueItem, "after_insert")
+def _new_item(mapper, connection, target: PrintQueueItem) -> None:
+    """A new item's id may be a deleted one's: the jobs and events still holding it belong to that one.
+
+    Jobs this session is linking to the new item now (in the same flush) are not old ones: they stay.
+    """
+    session = object_session(target)
+    linking = [
+        o.id
+        for o in ((session.new | session.dirty) if session is not None else ())
+        if isinstance(o, FarmPrintJob) and o.queue_item_id == target.id and o.id is not None
+    ]
+    jobs = connection.execute(
+        update(FarmPrintJob.__table__)
+        .where(FarmPrintJob.queue_item_id == target.id, FarmPrintJob.id.not_in(linking))
+        .values(queue_item_id=None)
+    ).rowcount
+    connection.execute(
+        update(FarmJobEvent.__table__).where(FarmJobEvent.queue_item_id == target.id).values(queue_item_id=None)
+    )
+    if jobs:
+        logger.info("Queue item %d reuses a deleted item's id: %d older farm job(s) let go of it", target.id, jobs)
 
 
 def _plain(name: str | None) -> str:
