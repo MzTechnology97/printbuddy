@@ -117,6 +117,7 @@ def _apply_log_level(debug: bool):
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("paho.mqtt").setLevel(logging.DEBUG if debug else logging.WARNING)
+    logging.getLogger("smbprotocol").setLevel(logging.WARNING)
 
     logger.info("Log level changed to %s", "DEBUG" if debug else "INFO")
 

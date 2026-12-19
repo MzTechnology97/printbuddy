@@ -345,6 +345,8 @@ if not app_settings.debug:
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("paho.mqtt").setLevel(logging.WARNING)
+    # smbprotocol logs every SMB request at INFO: the NAS scan filled gigabytes a day.
+    logging.getLogger("smbprotocol").setLevel(logging.WARNING)
 
 logging.info("Printbuddy starting - debug=%s, log_level=%s", app_settings.debug, log_level_str)
 
