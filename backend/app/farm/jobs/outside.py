@@ -8,7 +8,11 @@ this order:
    and pieces (farm jobs that disagree make it a proposal); or a plate's sliced output with that
    fingerprint says the plate;
 2. the archived file's SHA-256 is a farm job's file or a plate's sliced output;
-3. otherwise it is ``to_assign``, with a proposal when its name looks like a plate's 3MF; the
+3. its name carries a fingerprint (a file Printbuddy sent) and earlier prints of that file are
+   batches already, assigned by the user or recognised: when they all printed the same
+   components and pieces, so does this one (a reprint from the display needs no approval);
+   when they differ, the latest is a proposal;
+4. otherwise it is ``to_assign``, with a proposal when its name looks like a plate's 3MF; the
    user says the components and pieces (``assign``), or that it is not production.
 A plate whose components only differ by colour takes the one in the colour the printer fed,
 only when that colour is sure (``service.used_color(..., sure=True)``); otherwise it is a
@@ -191,6 +195,49 @@ async def _from_outputs(db: AsyncSession, sha8: str | None, sha256: str | None) 
     return []
 
 
+async def _from_batches(db: AsyncSession, sha8: str) -> tuple[list[dict], list | None]:
+    """Earlier prints of the file Printbuddy sent with this fingerprint that are batches already.
+
+    ``(parts, None)`` when they all printed the same components and pieces, ``([], latest)`` when they differ
+    (a proposal), ``([], None)`` when there is none or a component is no longer active.
+    """
+    hashed = select(PrintArchive.id).where(PrintArchive.content_hash.like(f"{sha8}%"))
+    sources = {f"archive:{i}" for i in (await db.execute(hashed)).scalars()}
+    query = select(FarmPrintJob).where(
+        FarmPrintJob.status == "outside",
+        FarmPrintJob.source.is_not(None),
+        or_(FarmPrintJob.source.in_(sources), FarmPrintJob.outside_name.like(f"%{sha8}%")),
+    )
+    prints: dict[str, list[FarmPrintJob]] = {}  # latest print first
+    for job in (await db.execute(query.order_by(FarmPrintJob.id.desc()))).scalars():
+        m = FINGERPRINT_RE.search(job.outside_name or "")
+        if job.source in sources or (m and m.group(1) == sha8):
+            prints.setdefault(job.source, []).append(job)
+    if not prints:
+        return [], None
+    latest = next(iter(prints.values()))
+    parts = [
+        {
+            "component_code": j.component_code,
+            "pieces": j.pieces or j.expected_pieces,
+            "color": j.color,
+            "plate_id": j.plate_id,
+        }
+        for j in sorted(latest, key=lambda j: j.id)
+    ]
+    codes = {p["component_code"] for p in parts}
+    active = select(FarmComponent.code, FarmComponent.name).where(
+        FarmComponent.code.in_(codes), FarmComponent.retired_at.is_(None)
+    )
+    names = dict((await db.execute(active)).all())
+    if set(names) != codes:
+        return [], None  # a component retired since: the user says what it is now
+    same = {frozenset((j.component_code, j.pieces or j.expected_pieces) for j in jobs) for jobs in prints.values()}
+    if len(same) == 1:
+        return parts, None
+    return [], [{**p, "name": names[p["component_code"]], "alternative": False} for p in parts]
+
+
 async def _proposal(db: AsyncSession, names: list[str | None]) -> list[dict] | None:
     """The parts of the plate whose 3MF (or sliced output) name is most like the print's."""
     core = next((c for n in names if n and (c := _core(n))), "")
@@ -249,6 +296,10 @@ async def recognise(
             parts = [p for p in parts if (p["color"] or "").lower() == used.lower()] or parts
         if parts:
             return ([], _offer(parts)) if _ambiguous(parts) else (_clean(parts), None)
+    if sha8:
+        parts, proposal = await _from_batches(db, sha8)
+        if parts or proposal:
+            return parts, proposal
     return [], await _proposal(db, names)
 
 

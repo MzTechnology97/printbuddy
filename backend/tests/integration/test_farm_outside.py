@@ -792,3 +792,127 @@ async def test_an_excluded_part_of_a_set_counts_complete_sets(async_client, db_s
     assert (await live(async_client, job.id))["pieces"] == 14  # still 14 complete sets
     status.skipped_objects = [1, 2, 3]
     assert summary(await batch(async_client, db_session, item, job.id, farm["a1"]))[:2] == (13, 15)
+
+
+async def assign_to_do(client, parts):
+    """Assign the one print left to assign; its batches."""
+    [job] = [j for j in (await client.get(f"{API}/jobs")).json() if j["state"] == "to_assign"]
+    r = await client.post(f"{API}/jobs/{job['id']}/assign", json={"parts": parts})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def to_do(jobs):
+    return [j for j in jobs if j["state"] == "to_assign"]
+
+
+@pytest.mark.asyncio
+async def test_a_reprint_of_a_file_printbuddy_sent_takes_its_earlier_batch(
+    async_client, db_session, farm, farm_notifications
+):
+    """A file Printbuddy sent (fingerprint ``__1234abcd``) that no farm job or plate output knows: assigned once by
+    hand, its reprints from the display are batches at once, with no notice; files Printbuddy did not send are not."""
+    from backend.app.farm import notify
+
+    a1 = farm["a1"]
+    other = (await async_client.post(f"{API}/components", json={"name": "Sotto", "color": "Nero"})).json()
+    db_session.add(archive(a1, "Gancio__1234abcd.3mf", "1234abcd" + "e" * 56, ended=at(10)))
+    await db_session.commit()
+    await outside.scan_archives(db_session)
+    both = [{"component_code": farm["code"], "pieces": 7}, {"component_code": other["code"], "pieces": 2}]
+    await assign_to_do(async_client, both)
+    for task in list(notify._tasks):
+        await task
+    farm_notifications.clear()
+
+    db_session.add_all(
+        [
+            archive(a1, "Gancio__1234abcd.3mf", "1234abcd" + "e" * 56, ended=at(11)),  # reprinted from the display
+            archive(a1, "Gancio.3mf", ended=at(12)),  # same name, not sent by Printbuddy: still asked
+        ]
+    )
+    await db_session.commit()
+    assert await outside.scan_archives(db_session) == 2
+    for task in list(notify._tasks):
+        await task
+
+    reprint = [b for b in await completed(async_client) if b["finished_at"] == "2026-01-01T11:00:00"]
+    assert sorted((b["component_code"], b["pieces"], b["outside_queue"]) for b in reprint) == sorted(
+        [(farm["code"], 7, True), (other["code"], 2, True)]
+    )
+    assert [j["print_name"] for j in to_do((await async_client.get(f"{API}/jobs")).json())] == ["Gancio.3mf"]
+    assert [values["batch"] for _, values in farm_notifications] == ["Gancio.3mf"]
+
+
+@pytest.mark.asyncio
+async def test_earlier_prints_of_one_file_that_disagree_are_a_proposal(async_client, db_session, farm):
+    a1 = farm["a1"]
+    # Two prints of the file waiting at once, assigned differently by hand.
+    db_session.add_all([archive(a1, "Gancio__1234abcd.3mf", ended=at(h)) for h in (10, 11)])
+    await db_session.commit()
+    await outside.scan_archives(db_session)
+    waiting = sorted(to_do((await async_client.get(f"{API}/jobs")).json()), key=lambda j: j["id"])
+    for job, pieces in zip(waiting, (7, 5), strict=True):
+        parts = {"parts": [{"component_code": farm["code"], "pieces": pieces}]}
+        assert (await async_client.post(f"{API}/jobs/{job['id']}/assign", json=parts)).status_code == 200
+    db_session.add(archive(a1, "Gancio__1234abcd.3mf", ended=at(12)))
+    await db_session.commit()
+    await outside.scan_archives(db_session)
+
+    [job] = to_do((await async_client.get(f"{API}/jobs")).json())
+    assert [(p["component_code"], p["pieces"], p["alternative"]) for p in job["proposal"]] == [(farm["code"], 5, False)]
+
+
+@pytest.mark.asyncio
+async def test_a_retired_component_is_asked_again(async_client, db_session, farm):
+    a1 = farm["a1"]
+    other = (await async_client.post(f"{API}/components", json={"name": "Sotto", "color": "Nero"})).json()
+    db_session.add(archive(a1, "Gancio__1234abcd.3mf", ended=at(10)))
+    await db_session.commit()
+    await outside.scan_archives(db_session)
+    await assign_to_do(async_client, [{"component_code": other["code"], "pieces": 3}])
+    comp = await db_session.scalar(select(FarmComponent).where(FarmComponent.code == other["code"]))
+    comp.retired_at = at(10, 30)
+    db_session.add(archive(a1, "Gancio__1234abcd.3mf", ended=at(11)))
+    await db_session.commit()
+    await outside.scan_archives(db_session)
+
+    [job] = to_do((await async_client.get(f"{API}/jobs")).json())
+    assert job["proposal"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_klipper_reprint_of_a_file_printbuddy_sent_takes_its_earlier_batch(
+    async_client, db_session, farm, monkeypatch
+):
+    from backend.app.services.printer_manager import printer_manager
+
+    def epoch(d: datetime) -> float:
+        return d.replace(tzinfo=timezone.utc).timestamp()
+
+    k2 = farm["k2"]
+    db_session.add(archive(k2, "K2-Gancio__fedc9876.gcode", ended=at(10)))  # printed while Printbuddy was on
+    await db_session.commit()
+    await outside.scan_archives(db_session)
+    await assign_to_do(async_client, [{"component_code": farm["code"], "pieces": 4}])
+    # Reprinted from the K2's screen while Printbuddy was off: only Moonraker's history has it.
+    jobs = [
+        {
+            "job_id": "00C1",
+            "filename": "K2-Gancio__fedc9876.gcode",
+            "status": "completed",
+            "start_time": epoch(at(12)),
+            "end_time": epoch(at(13)),
+        }
+    ]
+
+    class Client:
+        def _get(self, path):
+            return {"jobs": jobs if "&start=0&" in path else []}
+
+    monkeypatch.setattr(printer_manager, "get_client", lambda pid: Client() if pid == k2 else None)
+    assert await outside.scan_klipper_history(db_session) == 1
+
+    assert not to_do((await async_client.get(f"{API}/jobs")).json())
+    [batch] = [b for b in await completed(async_client) if b["finished_at"] == "2026-01-01T13:00:00"]
+    assert (batch["component_code"], batch["pieces"], batch["printer"]) == (farm["code"], 4, "K2")
