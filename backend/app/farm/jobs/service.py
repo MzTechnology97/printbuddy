@@ -784,9 +784,22 @@ def _unmapped(slots: list[dict], mapping: list[int]) -> list[int]:
 
 
 def _loaded_trays(printer_id: int) -> list[dict]:
-    """The printer's loaded slots with their global tray ids: AMS, K2 CFS, external spool."""
+    """The printer's loaded slots with their global tray ids: AMS, K2 CFS, external spool.
+
+    With an ACE Pro whose endless spool is on, in the order its driver uses the slots (``runout_order``, set by
+    the user): of two slots that fit a job alike, ``_slot_mapping`` takes the one the ACE would take first, and
+    the ACE moves on to the next by itself when it runs out. Otherwise in tray order, as before.
+    """
     status = printer_manager.get_status(printer_id)
-    return scheduler._build_loaded_filaments(status) if status is not None and status.raw_data else []
+    if status is None or not status.raw_data:
+        return []
+    trays = scheduler._build_loaded_filaments(status)
+    ace = status.raw_data.get("ace") if isinstance(status.raw_data, dict) else None
+    order = ace.get("runout_order") if isinstance(ace, dict) and ace.get("endless_spool_enabled") else None
+    if isinstance(order, list):
+        rank = {tool: n for n, tool in enumerate(order)}
+        trays.sort(key=lambda t: rank.get(t.get("global_tray_id"), len(rank)))  # stable: the rest keep their order
+    return trays
 
 
 def colour_name(color: str, colors: dict[str, str], tolerance: int) -> str | None:
