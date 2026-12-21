@@ -471,3 +471,51 @@ async def test_klipper_print_that_failed_at_once_is_not_requeued(db_session):
     async with db_session() as db:
         item = await db.get(PrintQueueItem, 1)
         assert (item.status, item.dispatch_attempts or 0) == ("printing", 0)
+
+
+class TestWatchdogFailsARefusedStart:
+    """A printer that answers the start with FAILED refused the file: fail at once (upstream #3886)."""
+
+    @staticmethod
+    async def _run(db_session, statuses, pre_state="FINISH", pre_fault_keys=frozenset()):
+        get_status = MagicMock(side_effect=[*statuses, *[statuses[-1]] * 50])
+        with (
+            patch("backend.app.services.print_scheduler.printer_manager.get_status", get_status),
+            patch("backend.app.services.print_scheduler.printer_manager.get_client", MagicMock(return_value=None)),
+            patch("backend.app.services.print_scheduler.async_session", db_session),
+            patch("backend.app.core.database.async_session", db_session),
+        ):
+            await PrintScheduler._watchdog_print_start(
+                queue_item_id=1,
+                printer_id=42,
+                pre_state=pre_state,
+                pre_subtask_id="OLD",
+                timeout=0.3,
+                poll_interval=0.01,
+                pre_fault_keys=pre_fault_keys,
+            )
+        async with db_session() as db:
+            return await db.get(PrintQueueItem, 1)
+
+    @pytest.mark.asyncio
+    async def test_failed_answer_fails_the_item_with_the_printer_fault(self, db_session):
+        from backend.app.services.bambu_mqtt import HMSError
+
+        fault = HMSError(code="0x4014", attr=0x05020000, module=5, severity=1)
+        failed = SimpleNamespace(state="FAILED", subtask_id="OLD", gcode_file=None, hms_errors=[fault])
+        item = await self._run(db_session, [failed])
+        assert item.status == "failed"
+        assert "refused to start" in item.error_message
+        assert "0502_4014" in item.error_message
+
+    @pytest.mark.asyncio
+    async def test_failed_left_from_the_previous_print_is_not_a_refusal(self, db_session):
+        """Already FAILED before the send and never anything else: the usual revert, not a failure."""
+        item = await self._run(db_session, [_status("FAILED", "OLD")], pre_state="FAILED")
+        assert item.status == "pending"
+
+    @pytest.mark.asyncio
+    async def test_failed_after_another_state_counts_even_from_failed(self, db_session):
+        item = await self._run(db_session, [_status("IDLE", "OLD"), _status("FAILED", "OLD")], pre_state="FAILED")
+        assert item.status == "failed"
+        assert "no error code" in item.error_message

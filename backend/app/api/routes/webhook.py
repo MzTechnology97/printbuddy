@@ -14,6 +14,7 @@ from backend.app.models.archive import PrintArchive
 from backend.app.models.print_queue import PrintQueueItem
 from backend.app.models.printer import Printer
 from backend.app.services.printer_manager import printer_manager
+from backend.app.utils.printer_models import gcode_mismatch_message
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +105,9 @@ async def webhook_add_to_queue(
     printer = result.scalar_one_or_none()
     if not printer:
         raise HTTPException(status_code=404, detail="Printer not found")
+    # Cross-model safety gate (upstream #2578, #3843), as POST /queue/ applies it.
+    if mismatch := gcode_mismatch_message(archive.sliced_for_model, printer.model):
+        raise HTTPException(status_code=400, detail=mismatch)
 
     # Get next position
     result = await db.execute(

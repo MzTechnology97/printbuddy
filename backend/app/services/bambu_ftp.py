@@ -41,6 +41,21 @@ class PrinterFTPBusyError(Exception):
     MESSAGE = "La stampante rifiuta nuove connessioni FTP (troppe sessioni aperte): spegnila e riaccendila"
 
 
+# Printers whose file service accepted a connection and then went silent (connect,
+# TLS handshake or login timed out), by IP: monotonic time of the last such stall.
+# A further attempt would hang for the whole socket timeout too and can leave the
+# printer holding another session, until it refuses every connection with 421
+# (upstream #3474, #3790). Cleared by the next connection that gets through.
+_FTPS_STALL_SECONDS = 120.0
+_ftps_stall_at: dict[str, float] = {}
+
+
+def _ftps_stalled(ip_address: str) -> bool:
+    """Did this printer's file service stall within the last _FTPS_STALL_SECONDS?"""
+    at = _ftps_stall_at.get(ip_address)
+    return at is not None and time.monotonic() - at < _FTPS_STALL_SECONDS
+
+
 class ImplicitFTP_TLS(FTP_TLS):
     """FTP_TLS subclass for implicit FTPS (port 990) with model-specific SSL handling.
 
@@ -200,6 +215,7 @@ class BambuFTPClient:
             logger.info(
                 f"FTP connected successfully to {self.ip_address} (model={self.printer_model}, prot_c={use_prot_c})"
             )
+            _ftps_stall_at.pop(self.ip_address, None)
             return True
         except ftplib.error_perm as e:
             logger.warning("FTP connection permission error to %s: %s", self.ip_address, e)
@@ -208,6 +224,7 @@ class BambuFTPClient:
         except TimeoutError as e:
             logger.warning("FTP connection timed out to %s: %s", self.ip_address, e)
             self._ftp = None
+            _ftps_stall_at[self.ip_address] = time.monotonic()
             return False
         except ssl.SSLError as e:
             logger.warning("FTP SSL error connecting to %s: %s", self.ip_address, e)
@@ -1305,6 +1322,7 @@ async def with_ftp_retry(
     retry_delay: float = 2.0,
     operation_name: str = "FTP operation",
     non_retry_exceptions: tuple[type[BaseException], ...] = (),
+    stall_ip: str | None = None,
     **kwargs,
 ) -> T | None:
     """Execute FTP operation with retry logic.
@@ -1316,6 +1334,9 @@ async def with_ftp_retry(
         retry_delay: Seconds to wait between retries (default: 2.0)
         operation_name: Name for logging purposes
         non_retry_exceptions: Exception types that should immediately abort retries
+        stall_ip: printer IP whose file-service stall ends the loop early (upstream #3790): each further
+            attempt would hang for the whole socket timeout. Pass it from an unattended caller that tries
+            again later anyway (the queue); one a user is waiting on keeps its retries.
         **kwargs: Keyword arguments for the operation
 
     Returns:
@@ -1342,10 +1363,20 @@ async def with_ftp_retry(
 
         # Don't wait after the last attempt
         if attempt < max_retries:
+            if stall_ip and _ftps_stalled(stall_ip):
+                logger.warning(
+                    "%s: stopping after attempt %s/%s - %s stopped answering on its file service, "
+                    "so further attempts would hang on it too",
+                    operation_name,
+                    attempt + 1,
+                    max_retries + 1,
+                    stall_ip,
+                )
+                break
             logger.info("%s will retry in %ss...", operation_name, retry_delay)
             await asyncio.sleep(retry_delay)
 
-    logger.error("%s failed after %s attempts", operation_name, max_retries + 1)
+    logger.error("%s failed after %s attempts", operation_name, attempt + 1)
     if last_error:
         logger.debug("Last error: %s", last_error)
     return None
