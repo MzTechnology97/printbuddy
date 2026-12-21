@@ -36,10 +36,36 @@ from backend.app.schemas.print_queue import (
 from backend.app.services.filament_deficit import compute_deficit_for_queue_item
 from backend.app.services.notification_service import notification_service
 from backend.app.services.queue_failure import requester
-from backend.app.utils.printer_models import normalize_printer_model, normalize_printer_model_id
+from backend.app.utils.printer_models import (
+    gcode_mismatch_message,
+    normalize_printer_model,
+    normalize_printer_model_id,
+)
 from backend.app.utils.threemf_tools import extract_filament_usage_from_3mf
 
 logger = logging.getLogger(__name__)
+
+
+async def _sliced_for_model(db: AsyncSession, archive_id: int | None, library_file_id: int | None) -> str | None:
+    """The model a queue item's file was sliced for, when its metadata says (upstream #2578)."""
+    if archive_id:
+        return await db.scalar(select(PrintArchive.sliced_for_model).where(PrintArchive.id == archive_id))
+    if library_file_id:
+        metadata = await db.scalar(select(LibraryFile.file_metadata).where(LibraryFile.id == library_file_id))
+        return (metadata or {}).get("sliced_for_model")
+    return None
+
+
+async def _gcode_mismatch_for_target(
+    db: AsyncSession, archive_id: int | None, library_file_id: int | None, printer_id: int | None, model: str | None
+) -> str | None:
+    """Why this file may not go to that printer (or model), or None (upstream #2578, #3843)."""
+    if printer_id is not None:
+        model = await db.scalar(select(Printer.model).where(Printer.id == printer_id))
+    if not model:
+        return None
+    return gcode_mismatch_message(await _sliced_for_model(db, archive_id, library_file_id), model)
+
 
 router = APIRouter(prefix="/queue", tags=["queue"])
 
@@ -459,6 +485,13 @@ async def add_to_queue(
         if not library_file:
             raise HTTPException(400, "Library file not found")
 
+    # Cross-model safety gate (upstream #2578, #3843): A1 G-code sent to a P1S drove its toolhead into the frame.
+    sliced_for = archive.sliced_for_model if archive else (library_file.file_metadata or {}).get("sliced_for_model")
+    if mismatch := gcode_mismatch_message(
+        sliced_for, assigned_printer.model if assigned_printer else target_model_norm
+    ):
+        raise HTTPException(400, mismatch)
+
     # Extract filament types for model-based assignment (used by scheduler for validation)
     required_filament_types = None
     if target_model_norm:
@@ -697,6 +730,13 @@ async def bulk_update_queue_items(
 
         # Ownership check
         if not can_modify_all and item.created_by_id != user.id:
+            skipped_count += 1
+            continue
+
+        # A move to a printer of a model its file was not sliced for is skipped (upstream #3843).
+        if update_data.get("printer_id") is not None and await _gcode_mismatch_for_target(
+            db, item.archive_id, item.library_file_id, update_data["printer_id"], None
+        ):
             skipped_count += 1
             continue
 
@@ -981,6 +1021,13 @@ async def update_queue_item(
         )
         if not result.scalars().first():
             raise HTTPException(400, f"No active printers for model: {update_data['target_model']}")
+
+    # Cross-model safety gate (upstream #2578, #3843) when the job moves to another printer or model.
+    if "printer_id" in update_data or "target_model" in update_data:
+        if mismatch := await _gcode_mismatch_for_target(
+            db, item.archive_id, item.library_file_id, new_printer_id, new_target_model
+        ):
+            raise HTTPException(400, mismatch)
 
     # Serialize ams_mapping to JSON for TEXT column storage
     if "ams_mapping" in update_data:

@@ -246,3 +246,51 @@ def normalize_printer_model(raw_model: str | None) -> str | None:
     # Strip "Bambu Lab " prefix for unknown models
     stripped = raw_model.replace("Bambu Lab ", "").strip()
     return stripped or None
+
+
+# Bambu models whose G-code may go to one another (upstream #2578): same frame
+# and toolhead travel. Short names, uppercase, no spaces.
+GCODE_COMPAT_FAMILIES = (frozenset(["X1", "X1C", "X1E", "P1P", "P1S"]),)
+# Bare names PRINTER_MODEL_MAP only knows with the "Bambu Lab " prefix.
+_GCODE_MODEL_ALIASES = {"X1CARBON": "X1C", "A1M": "A1MINI"}
+
+
+def _gcode_model_key(model: str) -> str:
+    """Any spelling of a model ("C11", "Bambu Lab X1 Carbon", "X1C") as one key."""
+    resolved = PRINTER_MODEL_ID_MAP.get(model.strip(), model.strip())
+    resolved = PRINTER_MODEL_MAP.get(resolved, resolved).replace("Bambu Lab ", "")
+    key = resolved.upper().replace(" ", "").replace("-", "")
+    return _GCODE_MODEL_ALIASES.get(key, key)
+
+
+_BAMBU_GCODE_KEYS = frozenset(
+    _gcode_model_key(m) for m in (*PRINTER_MODEL_MAP.values(), *PRINTER_MODEL_ID_MAP.values()) if "Snapmaker" not in m
+)
+
+
+def is_gcode_compatible(sliced_for_model: str | None, target_model: str | None) -> bool:
+    """May G-code sliced for one model go to a printer of the other (upstream #2578, #3843)?
+
+    Missing metadata on either side passes: legacy files without sliced_for_model keep working.
+    fork: only two known Bambu models are compared. Klipper and other printers name their
+    models freely ("Creality K1", "K1"), and a wrong refusal would stall the farm, so any
+    model that isn't a known Bambu one passes as before.
+    """
+    if not sliced_for_model or not target_model:
+        return True
+    a = _gcode_model_key(sliced_for_model)
+    b = _gcode_model_key(target_model)
+    if a == b or a not in _BAMBU_GCODE_KEYS or b not in _BAMBU_GCODE_KEYS:
+        return True
+    return any(a in family and b in family for family in GCODE_COMPAT_FAMILIES)
+
+
+def gcode_mismatch_message(sliced_for_model: str | None, target_model: str | None) -> str | None:
+    """Why a file sliced for one model may not go to a printer of the other, or None when it may.
+
+    The printer runs whatever G-code it is sent: A1 G-code on a P1S drove the
+    toolhead into the frame (upstream #3843).
+    """
+    if is_gcode_compatible(sliced_for_model, target_model):
+        return None
+    return f"File was sliced for {sliced_for_model} and cannot be sent to {target_model} printers"

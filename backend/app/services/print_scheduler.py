@@ -1,6 +1,7 @@
 """Print scheduler service - processes the print queue."""
 
 import asyncio
+import dataclasses
 import json
 import logging
 import time
@@ -41,7 +42,7 @@ from backend.app.services.printer_manager import printer_manager, supports_dryin
 from backend.app.services.printer_providers.factory import normalize_provider
 from backend.app.services.queue_preheat import QueuePreheat
 from backend.app.services.smart_plug_manager import smart_plug_manager
-from backend.app.utils.printer_models import normalize_printer_model
+from backend.app.utils.printer_models import gcode_mismatch_message, normalize_printer_model
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,39 @@ def _canonical_filament_type(ftype: str) -> str:
     """Return canonical type for equivalence matching."""
     upper = ftype.upper()
     return _FILAMENT_EQUIV_MAP.get(upper, upper)
+
+
+def _hms_entries(status) -> list[dict]:
+    """A printer status's HMS faults as dicts (code, attr, module, severity)."""
+    return [
+        dataclasses.asdict(err) if dataclasses.is_dataclass(err) else dict(err)
+        for err in getattr(status, "hms_errors", None) or []
+    ]
+
+
+def _hms_keys(status) -> frozenset[tuple[str, int]]:
+    """The faults a status holds, comparable across statuses."""
+    return frozenset((str(e.get("code")), int(e.get("attr") or 0)) for e in _hms_entries(status))
+
+
+def _start_failure_message(status, pre_keys: frozenset[tuple[str, int]] = frozenset()) -> str:
+    """The queue item's error when the printer answered the start with FAILED (upstream #3886).
+
+    Quotes the printer's own faults, preferring ones that appeared since the send over ones it
+    already held (left from an earlier job), and the task-stopping ones (severity 1), at most three.
+    """
+    from backend.app.main import _format_hms_error_summary  # main imports this module
+
+    faults = _hms_entries(status)
+    faults = [e for e in faults if (str(e.get("code")), int(e.get("attr") or 0)) not in pre_keys] or faults
+    faults = [e for e in faults if e.get("severity") == 1] or faults
+    summary = _format_hms_error_summary(faults[:3])
+    if not summary:
+        return (
+            "The printer refused to start the print and reported no error code. "
+            "Check the printer's screen, then start the job again."
+        )
+    return f"The printer refused to start the print ({summary}). Sending the same file again would be refused the same way."
 
 
 class PrintScheduler:
@@ -2135,6 +2169,9 @@ class PrintScheduler:
                         retry_delay=ftp_retry_delay,
                         operation_name=operation_name,
                         non_retry_exceptions=(PrinterFTPBusyError,),
+                        # The scheduler tries again after its backoff, so a hung file service gets one
+                        # attempt a round instead of every retry hanging on it (upstream #3790).
+                        stall_ip=printer_ip,
                     )
                 )
             return bool(
@@ -2246,6 +2283,18 @@ class PrintScheduler:
             await db.commit()
             logger.error("Queue item %s: No archive_id or library_file_id specified", item.id)
             await self._power_off_if_needed(db, item)
+            return
+
+        # Cross-model gate (upstream #2578, #3843): the printer runs whatever G-code it is sent, and another
+        # model's can drive the toolhead into the frame. Every start passes here (queue, farm, virtual printer,
+        # webhook), so a row from before the queue routes refused it is held too; moving it fixes it.
+        sliced_for = archive.sliced_for_model if archive else (library_file.file_metadata or {}).get("sliced_for_model")
+        if mismatch := gcode_mismatch_message(sliced_for, printer.model):
+            reason = f"{mismatch} - move it to a printer of a compatible model"
+            if item.waiting_reason != reason:
+                item.waiting_reason = reason
+                await db.commit()
+                logger.warning("Queue item %s held: %s", item.id, mismatch)
             return
 
         # Check file exists on disk
@@ -2485,6 +2534,9 @@ class PrintScheduler:
         pre_state = getattr(pre_status, "state", None) if pre_status else None
         pre_subtask_id = getattr(pre_status, "subtask_id", None) if pre_status else None
         pre_gcode_file = getattr(pre_status, "gcode_file", None) if pre_status else None
+        # The faults held before the send: the watchdog prefers new ones when it quotes why the
+        # printer refused the job (upstream #3886).
+        pre_fault_keys = _hms_keys(pre_status)
 
         # Start the print with AMS mapping, plate_id and print options
         # fork: what start_print itself logs (Moonraker's HTTP errors); Bambu's MQTT replies come later, elsewhere
@@ -2543,6 +2595,7 @@ class PrintScheduler:
                         pre_state,
                         pre_subtask_id,
                         pre_gcode_file,
+                        pre_fault_keys=pre_fault_keys,
                     )
                 )
 
@@ -2758,6 +2811,7 @@ class PrintScheduler:
         pre_gcode_file: str | None = None,
         timeout: float = 90.0,
         poll_interval: float = 3.0,
+        pre_fault_keys: frozenset[tuple[str, int]] = frozenset(),
     ) -> None:
         """Revert a queue item if the printer never acknowledges the start command.
 
@@ -2779,9 +2833,19 @@ class PrintScheduler:
 
         Timeout raised from 45 s → 90 s as belt-and-braces for slow transitions
         that also don't emit an early subtask_id tick.
+
+        A printer that refuses the file itself (e.g. HMS 0502-4014, "the slice file is incomplete")
+        can go PREPARE -> FAILED between two polls, so the active state is never seen; the item then
+        waited out the window and went back to pending to be sent again (upstream #3886). It fails at
+        once with the printer's own fault text. A FAILED left from an earlier print does not count:
+        a printer already FAILED before the send must show another state first.
         """
         deadline = time.monotonic() + timeout
         last_status = None
+        start_failed_status = None  # the status the printer answered this send with FAILED in
+        left_failed = pre_state != "FAILED"
+        # Bambu only: a Moonraker client says so itself (start_failed) and on_print_complete gives the reason.
+        watch_failed = not hasattr(printer_manager.get_client(printer_id), "start_failed")
         while time.monotonic() < deadline:
             await asyncio.sleep(poll_interval)
             status = printer_manager.get_status(printer_id)
@@ -2803,6 +2867,16 @@ class PrintScheduler:
                 # queue item stuck in 'printing' forever (#1370).
                 scheduler._release_dispatch_hold(printer_id)
                 return
+            if getattr(printer_manager.get_client(printer_id), "start_failed", False) is True:
+                # fork: Klipper took the print and failed it at once (e.g. the ACE macro found no
+                # slot with the material). on_print_complete fails the item; it must not go back in the queue.
+                scheduler._release_dispatch_hold(printer_id)
+                return
+            if status.state != "FAILED":
+                left_failed = True
+            elif left_failed and watch_failed:
+                start_failed_status = status
+                break
             if pre_subtask_id is not None and status.subtask_id is not None and status.subtask_id != pre_subtask_id:
                 # Printer picked up the job (subtask_id advanced). H2D can
                 # sit at FINISH for ~50 s after accepting project_file
@@ -2810,11 +2884,21 @@ class PrintScheduler:
                 # to our submission_id almost immediately (#1078).
                 scheduler._release_dispatch_hold(printer_id)
                 return
-            if getattr(printer_manager.get_client(printer_id), "start_failed", False) is True:
-                # fork: Klipper took the print and failed it at once (e.g. the ACE macro found no
-                # slot with the material). on_print_complete fails the item; it must not go back in the queue.
-                scheduler._release_dispatch_hold(printer_id)
-                return
+
+        if start_failed_status is not None and not _hms_keys(start_failed_status) - pre_fault_keys:
+            # The fault can arrive in a later push than the FAILED state: a few polls, so the
+            # error names the printer's reason. A print that starts meanwhile wins.
+            for _ in range(3):
+                await asyncio.sleep(poll_interval)
+                status = printer_manager.get_status(printer_id)
+                if status is None:
+                    continue
+                if status.state in _ACTIVE_PRINT_STATES:
+                    scheduler._release_dispatch_hold(printer_id)
+                    return
+                if status.state == "FAILED" and _hms_keys(status) - pre_fault_keys:
+                    start_failed_status = status
+                    break
 
         # No transition. Revert the item so the scheduler can retry.
         # Drop the in-memory hold so the retry isn't blocked by it.
@@ -2836,6 +2920,16 @@ class PrintScheduler:
             item.dispatch_attempts = (item.dispatch_attempts or 0) + 1
             item.started_at = None
             item.dispatching_at = None
+            if start_failed_status is not None:
+                # No retry: the printer looked at this file and refused it, and would refuse it again (#3886).
+                queue_failure.mark_failed(
+                    item,
+                    _start_failure_message(start_failed_status, pre_fault_keys),
+                    "start",
+                    technical=[f"printer answered the start with FAILED (state before: {pre_state})"],
+                )
+                await db.commit()
+                return "start_failed"
             if item.dispatch_attempts >= DISPATCH_MAX_ATTEMPTS:
                 queue_failure.mark_failed(
                     item,
@@ -2866,6 +2960,10 @@ class PrintScheduler:
             # other path) already moved the item past 'printing', don't run the
             # MQTT session-recovery logic below — a forced reconnect on a healthy
             # session breaks ongoing prints on the same printer.
+            return
+
+        if revert_outcome == "start_failed":
+            logger.error("Queue item %s: printer %d refused the print start - marked failed", queue_item_id, printer_id)
             return
 
         if revert_outcome == "gave_up":
