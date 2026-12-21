@@ -30,7 +30,7 @@ PROJECT_FILE = json.dumps({"print": {"command": "project_file", "sequence_id": "
 def _paho() -> mqtt.Client:
     return mqtt.Client(
         callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-        client_id="bambuddy_test_3454",
+        client_id="printbuddy_test_3454",
         protocol=mqtt.MQTTv311,
     )
 
