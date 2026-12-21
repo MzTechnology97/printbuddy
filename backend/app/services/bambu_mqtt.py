@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import ssl
+import sys
 import threading
 import time
 from collections import deque
@@ -22,7 +23,7 @@ from datetime import datetime, timezone
 import paho.mqtt.client as mqtt
 
 from backend.app.services.kprofile_drift import KProfileDriftGuard
-from backend.app.utils.paho_teardown import retire_paho_client
+from backend.app.utils.paho_teardown import discard_queued_publishes, retire_paho_client
 
 logger = logging.getLogger(__name__)
 
@@ -460,6 +461,12 @@ class BambuMQTTClient:
         self._dev_mode_probe_time: float = 0.0  # monotonic timestamp when probe was sent
         self._dev_mode_probe_failures: int = 0  # consecutive unanswered probes
         self._connect_time: float = 0.0  # monotonic timestamp of last _on_connect
+        # paho retries a lost connection on its own and tells nobody when an attempt
+        # fails, so a printer that never came back left no trace (upstream #3946).
+        # Counted per outage, logged at the first failure and then at most every
+        # CONNECT_FAIL_LOG_INTERVAL.
+        self._connect_failures: int = 0
+        self._connect_fail_logged_at: float = 0.0
 
         # Set when check_staleness() force-closes the socket to trigger reconnect.
         # Prevents _on_disconnect from redundantly broadcasting state (already done).
@@ -554,9 +561,8 @@ class BambuMQTTClient:
         #   → socket-close fallback. There is no running loop on that thread
         #     to hand a rebuilt client, so close the socket and let paho's own
         #     loop detect the broken connection and auto-reconnect (same
-        #     instance, same client_id — queue replay is theoretically
-        #     possible here but those paths have always done socket-close and
-        #     #1136 was specifically triggered from the dispatch path).
+        #     instance, same client_id). paho would re-send its old outbox on
+        #     that reconnect; _on_connect empties it first (#3454).
         logger.warning("[%s] Forcing MQTT reconnect: %s", self.serial_number, reason)
         self._stale_reconnecting = True
         self.state.connected = False
@@ -609,9 +615,8 @@ class BambuMQTTClient:
         broken connection and triggers auto-reconnect on the SAME client
         instance. Safe to call from paho's own network thread (the loop
         polls the socket on every iteration and handles a closed socket
-        gracefully). Used as a fallback when hard-reset isn't safe; queue
-        replay remains theoretically possible here but #1136 specifically
-        traced through the dispatch-deadline path which now hard-resets."""
+        gracefully). Used as a fallback when hard-reset isn't safe. The old
+        outbox is not re-sent: _on_connect empties it first (#3454)."""
         if self._client:
             try:
                 sock = self._client.socket()
@@ -620,8 +625,64 @@ class BambuMQTTClient:
             except Exception:
                 pass
 
+    def _drop_previous_connection_commands(self, client) -> None:
+        """Forget every command queued on an earlier connection (#3454).
+
+        Called first in on_connect, which paho runs before it re-sends its
+        old outbox. Makes every printer command at most once per connection;
+        a command lost in the seconds before a drop is clicked again."""
+        dropped = discard_queued_publishes(client)
+        if dropped is None:
+            logger.warning(
+                "[%s] Cannot clear paho's outbox on reconnect (paho internals changed); "
+                "commands from the previous connection may be sent again",
+                self.serial_number,
+            )
+        elif dropped:
+            logger.info(
+                "[%s] Dropped %d command(s) queued on the previous MQTT connection",
+                self.serial_number,
+                dropped,
+            )
+
+    CONNECT_FAIL_LOG_INTERVAL = 300.0
+
+    def network_thread_alive(self) -> bool:
+        """Is paho's network thread still running for the current client?
+
+        That thread is what reconnects after a drop. Once it has ended, nothing
+        will reconnect this client again (upstream #3946)."""
+        client = self._client
+        thread = getattr(client, "_thread", None) if client is not None else None
+        return thread is not None and thread.is_alive()
+
+    def _on_connect_fail(self, client, userdata):
+        """paho could not reopen the connection; it retries after its backoff.
+
+        paho calls this from inside its ``except OSError`` around the attempt,
+        so the error is still the one being handled here."""
+        error = sys.exc_info()[1]
+        self._connect_failures += 1
+        now = time.monotonic()
+        if self._connect_failures > 1 and now - self._connect_fail_logged_at < self.CONNECT_FAIL_LOG_INTERVAL:
+            return
+        self._connect_fail_logged_at = now
+        logger.warning(
+            "[%s] MQTT reconnect attempt failed (%d so far): %s",
+            self.serial_number,
+            self._connect_failures,
+            f"{type(error).__name__}: {error}" if error is not None else "no error reported",
+        )
+
     def _on_connect(self, client, userdata, flags, rc, properties=None):
         if rc == 0:
+            if self._connect_failures:
+                logger.info(
+                    "[%s] MQTT reconnected after %d failed attempt(s)", self.serial_number, self._connect_failures
+                )
+            self._connect_failures = 0
+            # First, before anything here publishes on the new connection.
+            self._drop_previous_connection_commands(client)
             self.state.connected = True
             self._stale_reconnecting = False  # Clear stale-reconnect flag on successful connect
             # Reset per-connection warning state so warnings fire once per (re)connection
@@ -3328,6 +3389,7 @@ class BambuMQTTClient:
         self._client.on_disconnect = self._on_disconnect
         self._client.on_subscribe = self._on_subscribe
         self._client.on_message = self._on_message
+        self._client.on_connect_fail = self._on_connect_fail
 
         # TLS setup - Bambu uses self-signed certs
         ssl_context = ssl.create_default_context()
@@ -3380,6 +3442,7 @@ class BambuMQTTClient:
         """
         # Every start (queue, manual, webhook, virtual printer) comes through here. A project_file sent while the
         # printer prints is answered with 0500_4004 "device busy", and on an A1 that cancels the running print.
+        # A QoS-1 replay on reconnect would bypass this guard; _on_connect empties paho's outbox first (#3454).
         if self.state.state in ("PREPARE", "SLICING", "RUNNING", "PAUSE"):
             logger.warning(
                 "[%s] start_print refused: printer busy (gcode_state=%s), %s not sent",

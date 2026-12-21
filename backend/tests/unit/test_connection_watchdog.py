@@ -106,3 +106,12 @@ async def test_one_failing_printer_does_not_stop_the_sweep():
     good = _client(connected=False, last_message_age=9999.0)
     await _sweep({1: bad, 2: good})
     good.force_reconnect_stale_session.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_stopped_network_thread_is_rebuilt_even_when_port_is_closed():
+    """paho's thread is what reconnects; once it has ended nothing would (upstream #3946)."""
+    client = _client(connected=False, last_message_age=9999.0)
+    client.network_thread_alive.return_value = False
+    assert await _sweep({1: client}, port_open=False) == 1
+    client.force_reconnect_stale_session.assert_called_once()
