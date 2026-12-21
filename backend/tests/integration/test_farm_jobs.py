@@ -602,6 +602,31 @@ def test_slot_mapping_reads_colours_in_any_form():
     assert service._slot_mapping(used, trays, "f28c28", 80) == [3]  # within the farm's tolerance
 
 
+def test_two_slots_alike_on_an_ace_go_in_its_runout_order(monkeypatch):
+    """An SV08 with an ACE Pro: black PETG in slot 2 (new) and slot 3 (nearly used up); the user set the ACE to use
+    3 first and then 2 when it runs out. Slot 3 is chosen; without endless spool, the first slot as before."""
+    from types import SimpleNamespace
+
+    trays = [
+        {"type": "PLA", "color": "#000000", "global_tray_id": 0},
+        {"type": "PETG", "color": "#000000", "global_tray_id": 2},
+        {"type": "PETG", "color": "#000000", "global_tray_id": 3},
+    ]
+    ace = {"endless_spool_enabled": True, "runout_order": [3, 2, 0, 1]}
+    status = SimpleNamespace(raw_data={"ace": ace})
+    monkeypatch.setattr(service.printer_manager, "get_status", lambda pid: status)
+    monkeypatch.setattr(service.scheduler, "_build_loaded_filaments", lambda s: [dict(t) for t in trays])
+    used = [{"slot_id": 1, "type": "PETG"}]
+
+    assert service._slot_mapping(used, service._loaded_trays(11), "000000", 80) == [3]
+    ace["endless_spool_enabled"] = False
+    assert service._slot_mapping(used, service._loaded_trays(11), "000000", 80) == [2]
+    status.raw_data = {}  # nothing reported yet
+    assert service._loaded_trays(11) == []
+    status.raw_data = {"print_stats": {}}  # a Bambu or a Klipper without ACE: tray order
+    assert [t["global_tray_id"] for t in service._loaded_trays(11)] == [0, 2, 3]
+
+
 @pytest.mark.asyncio
 async def test_klipper_gcode_row_has_the_plate_time_grams_and_picture(db_session, tmp_path, monkeypatch):
     """The K2 queue row showed no picture, time or grams: the extracted G-code's row carries the plate's."""
