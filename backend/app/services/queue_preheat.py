@@ -141,12 +141,16 @@ class QueuePreheat:
         else:
             self._heaters_off(printer_id, entry)
 
-    async def sweep(self, db, pending: list) -> None:
-        """End of a tick: preheats whose item did not reach the start stop, and their reason goes."""
+    async def sweep(self, db, pending: list, sending: dict[int, int] | None = None) -> None:
+        """End of a tick: preheats whose item did not reach the start stop, and their reason goes.
+
+        ``sending``: printer id -> the item on its way to it (fork: sent in a task of its own, it keeps its heat
+        until ``finished``).
+        """
         by_id = {i.id: i for i in pending}
         dirty = False
         for pid, entry in list(self.active.items()):
-            if (entry.item_id, pid) in self._seen:
+            if (entry.item_id, pid) in self._seen or (sending or {}).get(pid) == entry.item_id:
                 continue
             logger.info("Queue item %s: preheat on printer %s stopped (no longer starting there)", entry.item_id, pid)
             self._stop(pid)

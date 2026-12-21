@@ -86,6 +86,38 @@ def _canonical_filament_type(ftype: str) -> str:
     return _FILAMENT_EQUIV_MAP.get(upper, upper)
 
 
+class PrinterStartedAnotherPrint(Exception):
+    """Fork: the printer began a print (from the slicer, the display or the app) while a queue job was on its way."""
+
+
+_PRINTING_STATES = frozenset({"PREPARE", "SLICING", "RUNNING", "PAUSE"})
+
+
+def _stop_if_printing(printer_id: int):
+    """An upload progress callback that ends the upload once the printer is printing something else.
+
+    Run in the FTP thread at each block. Raising stops the send and deletes the partial file (``upload_file``).
+    An A1 printing takes a file at a few KB/s, and the job could not start there anyway.
+    """
+
+    def check(sent: int, total: int) -> None:
+        status = printer_manager.get_status(printer_id)
+        if status is not None and status.state in _PRINTING_STATES:
+            raise PrinterStartedAnotherPrint(
+                f"printer {printer_id} started another print ({status.state}) during the upload, at {sent}/{total} bytes"
+            )
+
+    return check
+
+
+def _started_another_print(error: BaseException | None) -> bool:
+    """The upload error is (or comes from) PrinterStartedAnotherPrint: ``upload_file`` wraps it when the partial
+    file could not be deleted."""
+    return isinstance(error, PrinterStartedAnotherPrint) or isinstance(
+        getattr(error, "__cause__", None), PrinterStartedAnotherPrint
+    )
+
+
 class PrintScheduler:
     """Background scheduler that processes the print queue."""
 
@@ -138,6 +170,10 @@ class PrintScheduler:
         self._backoff_item: dict[int, int] = {}
         # Chamber preheat before warm-chamber prints (upstream #1468), across ticks: see queue_preheat.
         self.preheat = QueuePreheat()
+        # fork: a job is sent in a task of its own, so a slow upload (an A1 on Wi-Fi takes minutes per file) does
+        # not stop the queue of every other printer. printer_id -> the queue item being sent to it.
+        self._sending: dict[int, int] = {}
+        self._send_tasks: set[asyncio.Task] = set()
 
     async def run(self):
         """Main loop - check queue every interval."""
@@ -158,6 +194,43 @@ class PrintScheduler:
         """Stop the scheduler."""
         self._running = False
         logger.info("Print scheduler stopped")
+
+    def _send(self, item_id: int, printer_id: int, *, any_printer: bool = False, mapping_computed_here: bool = False):
+        """Fork: send a queue item in a task of its own; the printer counts as busy until the task ends.
+
+        Upstream awaited ``_start_print`` inside ``check_queue``: one upload to a slow printer (an A1 on Wi-Fi,
+        76 MB at a few KB/s while it printed something else) held the queue of every printer for over an hour.
+        """
+        self._sending[printer_id] = item_id
+        task = asyncio.create_task(self._send_item(item_id, printer_id, any_printer, mapping_computed_here))
+        self._send_tasks.add(task)
+        task.add_done_callback(self._send_tasks.discard)
+
+    async def _send_item(self, item_id: int, printer_id: int, any_printer: bool, mapping_computed_here: bool):
+        try:
+            async with async_session() as db:
+                item = await db.get(PrintQueueItem, item_id)
+                if item is None or item.status != "pending":  # cancelled or deleted meanwhile
+                    return
+                await self._start_print(db, item)
+                self.preheat.finished(printer_id, sent=item.status == "printing")
+                await self.preheat._store(db)  # after the tick's own store: a restart must not find it
+                if any_printer and item.status == "pending":
+                    # Not sent: the printer turned busy or refused the file. Back to the pool, so another
+                    # printer of the model can take it; a mapping worked out for this printer goes too.
+                    item.printer_id = None
+                    if mapping_computed_here:
+                        item.ams_mapping = None
+                    await db.commit()
+        except Exception:
+            logger.exception("Queue item %s: sending it to printer %s failed", item_id, printer_id)
+        finally:
+            self._sending.pop(printer_id, None)
+
+    async def sends_done(self) -> None:
+        """Wait until the queue items being sent are sent (or not): for tests."""
+        while self._send_tasks:
+            await asyncio.gather(*list(self._send_tasks), return_exceptions=True)
 
     async def _clear_stale_dispatch_claims(self, *, at_startup: bool = False) -> None:
         """Release dispatch claims left behind by a crashed scheduler process."""
@@ -258,6 +331,7 @@ class PrintScheduler:
                     busy_printers.add(held_printer_id)
             # A printer that refused its last upload waits out its backoff: every job of it stays queued (#3210).
             busy_printers |= self.printers_refusing_uploads()
+            busy_printers |= set(self._sending)  # fork: a job is on its way to these printers
 
             # Log skip reasons once per queue check (not per item)
             skip_reasons: dict[str, int] = {}
@@ -387,9 +461,9 @@ class PrintScheduler:
                         busy_printers.add(item.printer_id)
                         continue
 
-                    # Start the print
-                    await self._start_print(db, item)
-                    self.preheat.finished(item.printer_id, sent=item.status == "printing")
+                    # Start the print (fork: in a task of its own, see _send)
+                    await db.commit()
+                    self._send(item.id, item.printer_id)
                     busy_printers.add(item.printer_id)
 
                     # SJF starvation guard: mark items that were jumped
@@ -540,14 +614,15 @@ class PrintScheduler:
                         if await self._block_on_filament_deficit(db, item):
                             continue
 
-                        if await self.preheat.ready(self, db, item):
-                            await self._start_print(db, item)
-                            self.preheat.finished(printer_id, sent=item.status == "printing")
                         busy_printers.add(printer_id)
-                        if item.status == "pending":
-                            # Not sent (or preheating): the printer turned busy or refused the file. Back to the
-                            # pool (a preheating job keeps its printer, ``preheat.printer_of``), so another
-                            # printer of the model can take it; a mapping worked out for this printer goes too.
+                        if await self.preheat.ready(self, db, item):
+                            await db.commit()
+                            self._send(
+                                item.id, printer_id, any_printer=True, mapping_computed_here=mapping_computed_here
+                            )
+                        elif item.status == "pending":
+                            # Preheating: back to the pool (it keeps its printer, ``preheat.printer_of``); a
+                            # mapping worked out for this printer goes too. Not sent: the same, in _send_item.
                             item.printer_id = None
                             if mapping_computed_here:
                                 item.ams_mapping = None
@@ -572,7 +647,7 @@ class PrintScheduler:
                                     other.been_jumped = True
                             await db.commit()
 
-            await self.preheat.sweep(db, items)
+            await self.preheat.sweep(db, items, self._sending)
 
             # Log summary of skip reasons (helps diagnose why queue items aren't starting)
             if skip_reasons:
@@ -2121,6 +2196,7 @@ class PrintScheduler:
         if await farm_printer_files.before_upload(printer_id, remote_path):  # fork: file already on the printer
             return True
         if provider == "bambu":
+            stop = _stop_if_printing(printer_id)  # fork
             if ftp_retry_enabled:
                 return bool(
                     await with_ftp_retry(
@@ -2131,10 +2207,11 @@ class PrintScheduler:
                         remote_path,
                         socket_timeout=ftp_timeout,
                         printer_model=printer_model,
+                        progress_callback=stop,
                         max_retries=ftp_retry_count,
                         retry_delay=ftp_retry_delay,
                         operation_name=operation_name,
-                        non_retry_exceptions=(PrinterFTPBusyError,),
+                        non_retry_exceptions=(PrinterFTPBusyError, PrinterStartedAnotherPrint),
                     )
                 )
             return bool(
@@ -2145,6 +2222,7 @@ class PrintScheduler:
                     remote_path,
                     socket_timeout=ftp_timeout,
                     printer_model=printer_model,
+                    progress_callback=stop,
                 )
             )
 
@@ -2362,6 +2440,8 @@ class PrintScheduler:
             logger.debug("Queue item %s: Delete result: %s", item.id, delete_result)
         except Exception as e:
             logger.debug("Queue item %s: Delete failed (may not exist): %s", item.id, e)
+        remote_path = farm_printer_files.reused_path(item.printer_id, remote_path)  # fork: the old .3mf name
+        remote_filename = remote_path.lstrip("/")
 
         upload_error: Exception | None = None
         upload_log: list[str] = []
@@ -2412,6 +2492,14 @@ class PrintScheduler:
                 printer_id=item.printer_id,
                 detail={"seconds": round(time.monotonic() - upload_started, 1), "log": upload_log},
             )
+
+        if not uploaded and _started_another_print(upload_error):
+            # fork: the printer started a print of someone else's during the upload: the job waits for it to end,
+            # with no refusal charged (the printer took nothing wrong) and the partial file already deleted.
+            item.dispatching_at = None
+            await db.commit()
+            logger.warning("Queue item %s: %s; it stays queued", item.id, upload_error)
+            return
 
         if not uploaded:
             # fork: the error the upload really hit (FTP code, HTTP status...), not only the generic advice

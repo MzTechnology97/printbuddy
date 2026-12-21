@@ -101,6 +101,7 @@ async def tick(test_engine, scheduler, rig: Rig):
         for name in ("on_queue_job_failed", "on_queue_job_started", "on_queue_job_waiting", "on_queue_job_assigned"):
             setattr(notify, name, AsyncMock())
         await scheduler.check_queue()
+        await scheduler.sends_done()
     return notify
 
 
