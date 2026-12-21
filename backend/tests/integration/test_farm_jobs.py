@@ -627,6 +627,23 @@ def test_two_slots_alike_on_an_ace_go_in_its_runout_order(monkeypatch):
     assert [t["global_tray_id"] for t in service._loaded_trays(11)] == [0, 2, 3]
 
 
+def test_slot_mapping_prefers_the_emptier_spool_when_the_setting_says_so():
+    """SV08 2026-12-21: two black PETG spools in the ACE, the dialog proposed slot 4 (18% left, the
+    "prefer lowest filament" setting) but nobody clicked it, and the farm sent slot 3 (58%)."""
+    used = [{"slot_id": 1, "type": "PETG", "color": "#000000"}]
+    trays = [
+        {"type": "PETG", "color": "#000000", "global_tray_id": 0, "remain": -1},  # unknown: last
+        {"type": "PETG", "color": "#000000", "global_tray_id": 2, "remain": 58},
+        {"type": "PETG", "color": "#000000", "global_tray_id": 3, "remain": 18},
+    ]
+    assert service._slot_mapping(used, trays, "000000", 80) == [0]  # setting off: nearest colour, first
+    assert service._slot_mapping(used, trays, "000000", 80, prefer_lowest=True) == [3]
+    near = [{"type": "PETG", "color": "#101010", "global_tray_id": 1, "remain": 40}, trays[1]]
+    assert service._slot_mapping(used, near, "000000", 80, prefer_lowest=True) == [1]  # emptier beats nearer
+    ordered = [dict(trays[1], runout_ordered=True), dict(trays[2], runout_ordered=True)]  # ACE: slot 3 first
+    assert service._slot_mapping(used, ordered, "000000", 80, prefer_lowest=True) == [2]  # its order wins
+
+
 @pytest.mark.asyncio
 async def test_klipper_gcode_row_has_the_plate_time_grams_and_picture(db_session, tmp_path, monkeypatch):
     """The K2 queue row showed no picture, time or grams: the extracted G-code's row carries the plate's."""

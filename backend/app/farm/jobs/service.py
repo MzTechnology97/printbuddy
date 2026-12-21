@@ -799,6 +799,8 @@ def _loaded_trays(printer_id: int) -> list[dict]:
     if isinstance(order, list):
         rank = {tool: n for n, tool in enumerate(order)}
         trays.sort(key=lambda t: rank.get(t.get("global_tray_id"), len(rank)))  # stable: the rest keep their order
+        for tray in trays:
+            tray["runout_ordered"] = True  # the ACE's order decides, not "prefer lowest filament"
     return trays
 
 
@@ -1022,12 +1024,27 @@ async def _printed_pieces(db: AsyncSession, job: FarmPrintJob, excluded: list[st
     return max(planned - (full - _pieces(left, comp, own)), 0) if full else None
 
 
-def _slot_mapping(used: list[dict], trays: list[dict], color_hex: str, tolerance: float) -> list[int] | None:
+def _slot_mapping(
+    used: list[dict], trays: list[dict], color_hex: str, tolerance: float, prefer_lowest: bool = False
+) -> list[int] | None:
     """Each filament the plate uses on a tray of the component's colour and a compatible material, the others
-    -1 (position = slot_id - 1, as upstream's ``ams_mapping``); None when one of them has no such tray."""
+    -1 (position = slot_id - 1, as upstream's ``ams_mapping``); None when one of them has no such tray.
+
+    ``prefer_lowest`` (the "prefer lowest filament" setting): among the fitting trays the one with the least
+    left, as the send dialog proposes it; otherwise the nearest colour."""
 
     def distance(tray: dict) -> float:
         return plan.color_distance(tray["color"].lstrip("#").lower()[:6], color_hex)
+
+    def left(tray: dict) -> float:
+        remain = tray.get("remain", -1)
+        return remain if isinstance(remain, (int, float)) and remain >= 0 else 101  # unknown: last, as the dialog
+
+    def rank(tray: dict) -> tuple:
+        # An ACE with endless spool lists its trays in its runout order (_loaded_trays): that order, set
+        # for that printer, beats the global setting.
+        lowest = prefer_lowest and not tray.get("runout_ordered")
+        return (left(tray), distance(tray)) if lowest else (distance(tray),)
 
     mapping = [-1] * max(f["slot_id"] for f in used)
     for f in used:
@@ -1039,7 +1056,7 @@ def _slot_mapping(used: list[dict], trays: list[dict], color_hex: str, tolerance
         ]
         if not fits:
             return None
-        mapping[f["slot_id"] - 1] = min(fits, key=distance)["global_tray_id"]
+        mapping[f["slot_id"] - 1] = min(fits, key=rank)["global_tray_id"]
     return mapping
 
 
@@ -1073,6 +1090,8 @@ async def dispatch_once(db: AsyncSession) -> int:
     )
     busy |= scheduler.printers_refusing_uploads()  # it refused its last file: a job placed there would only wait
     busy |= scheduler.preheat.printers()  # heating for an "any model" job (upstream #1468)
+    # The slot the send dialog proposes is not sent unless clicked: pick it by the same rule here.
+    prefer_lowest = await scheduler._get_bool_setting(db, "prefer_lowest_filament")
     created = 0
     for job in jobs:
         comp = await db.scalar(select(FarmComponent).where(FarmComponent.code == job.component_code))
@@ -1137,7 +1156,9 @@ async def dispatch_once(db: AsyncSession) -> int:
                     spool = None  # a spool of that colour, when the slots can't be mapped
                     if not (unreadable or mapped):
                         if slots and not printer.get("by_hand"):
-                            auto = _slot_mapping(slots, _loaded_trays(printer["id"]), color_hex, tolerance)
+                            auto = _slot_mapping(
+                                slots, _loaded_trays(printer["id"]), color_hex, tolerance, prefer_lowest
+                            )
                         else:  # no slice_info, or a spool set by hand on a Klipper: the colour check only
                             spool = _matching_spool(printer, plate.materials or [], color_hex, tolerance)
                     loaded = bool(mapped or auto or spool)
