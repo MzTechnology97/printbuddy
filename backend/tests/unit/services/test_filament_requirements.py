@@ -26,7 +26,7 @@ def _make_3mf(
     def _filament_xml(filaments: list[dict]) -> str:
         return "".join(
             f'<filament id="{f["id"]}" type="{f["type"]}" color="{f["color"]}" '
-            f'used_g="{f["used_g"]}" tray_info_idx="{f.get("tray_info_idx", "")}"/>'
+            f'used_g="{f["used_g"]}" tray_info_idx="{f.get("tray_info_idx", "")}" {f.get("extra", "")}/>'
             for f in filaments
         )
 
@@ -64,6 +64,19 @@ class TestExtractFilamentRequirements:
             {"slot_id": 1, "type": "PLA", "color": "#FFFFFF", "tray_info_idx": "", "used_grams": 12.5},
             {"slot_id": 2, "type": "PETG", "color": "#000000", "tray_info_idx": "", "used_grams": 4.2},
         ]
+
+    def test_marks_filaments_printing_only_supports(self, tmp_path: Path):
+        """Fork (farm): the slice's used_for_object/used_for_support say which filament prints only supports."""
+        f = tmp_path / "model.3mf"
+        part = 'used_for_object="true" used_for_support="false"'
+        support = 'used_for_object="false" used_for_support="true"'
+        filaments = [
+            {"id": "1", "type": "PETG", "color": "#000000", "used_g": "568", "extra": part},
+            {"id": "2", "type": "PLA", "color": "#757575", "used_g": "97", "extra": support},
+        ]
+        _make_3mf(f, plates=[(2, filaments)])
+        out = extract_filament_requirements(f, plate_id=2)
+        assert [r.get("support_only", False) for r in out] == [False, True]
 
     def test_skips_zero_use_filaments(self, tmp_path: Path):
         """Slot present in slice_info.config but `used_g <= 0` means the
