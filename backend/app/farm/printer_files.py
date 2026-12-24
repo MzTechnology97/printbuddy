@@ -16,10 +16,14 @@ printer set to keep its files skips that delete; the clean-up above removes them
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
 import re
+import shutil
+import tempfile
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -152,6 +156,49 @@ def reused_path(printer_id: int, remote_path: str) -> str:
     """The path to start: the one the printer has this file at, when ``check_reusable`` found it under the old
     ``.3mf`` name, otherwise ``remote_path``."""
     return _reused_as.pop((printer_id, remote_path), remote_path)
+
+
+_TITLE_RE = re.compile(rb'(<metadata name="Title">)[^<]+(</metadata>)')
+_MODEL_XML = "3D/3dmodel.model"
+
+
+def _write_untitled(path: Path) -> Path | None:
+    with zipfile.ZipFile(path) as src:
+        if _MODEL_XML not in src.namelist():
+            return None
+        model, found = _TITLE_RE.subn(rb"\1\2", src.read(_MODEL_XML))
+        if not found:
+            return None
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".3mf") as tmp:
+            out = Path(tmp.name)
+        try:
+            with zipfile.ZipFile(out, "w") as dst:
+                for info in src.infolist():
+                    if info.filename == _MODEL_XML:
+                        dst.writestr(copy.copy(info), model)
+                    else:  # streamed: the G-code can be hundreds of MB
+                        with src.open(info) as r, dst.open(copy.copy(info), "w") as w:
+                            shutil.copyfileobj(r, w, 1024 * 1024)
+        except BaseException:
+            out.unlink(missing_ok=True)
+            raise
+        return out
+
+
+async def untitled(path: Path, provider: str, model: str | None) -> Path | None:
+    """A temporary copy of the 3MF without its project title, for the caller to send and delete; None: send ``path``.
+
+    A Bambu screen names a file by the title inside it, when there is one: a project started from another one
+    kept that one's title, and its file could not be found for a reprint. Without a title the screen shows the
+    file name. Not needed on the A1 and P1, which go by the file name.
+    """
+    if provider != "bambu" or (model or "").upper().startswith(("A1", "P1")):
+        return None
+    try:
+        return await asyncio.to_thread(_write_untitled, path)
+    except Exception as exc:  # only how the screen names it: send the file as it is
+        logger.warning("Could not take the title out of %s: %s", path, exc)
+        return None
 
 
 def ghost_print_risk(model: str | None) -> bool:

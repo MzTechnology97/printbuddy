@@ -2456,6 +2456,10 @@ class PrintScheduler:
         # 3MF rewrite, while Moonraker/K-series must keep .gcode/.3mf intact.
         remote_filename = self._remote_filename_for_provider(plan[0] if plan else filename, provider)
         remote_filename = await farm_printer_files.fingerprint(remote_filename, file_path)  # fork: reuse on printer
+        # fork: without the project's title, so the printer's screen lists it by its name. The fingerprint above is
+        # the original's, which is how the farm knows a print started from the screen.
+        untitled_path = await farm_printer_files.untitled(file_path, provider, printer.model)
+        send_path = untitled_path or file_path
         # Upload to root directory (not /cache/) - the start_print command references
         # files by name only (ftp://{filename}), so they must be in the root
         remote_path = f"/{remote_filename}"
@@ -2484,7 +2488,7 @@ class PrintScheduler:
                 ftp_timeout=ftp_timeout,
                 printer_model=printer.model,
                 # Bambu gets this very file; Klipper gets G-code taken out of it, of another size
-                size=file_path.stat().st_size if provider == "bambu" and file_path and file_path.exists() else None,
+                size=send_path.stat().st_size if provider == "bambu" and send_path and send_path.exists() else None,
             )
             logger.debug("Queue item %s: Delete result: %s", item.id, delete_result)
         except Exception as e:
@@ -2503,13 +2507,13 @@ class PrintScheduler:
             detail={
                 "remote_path": remote_path,
                 "provider": provider,
-                "size": file_path.stat().st_size if file_path and file_path.exists() else None,
+                "size": send_path.stat().st_size if send_path and send_path.exists() else None,
                 "plate": item.plate_id,
             },
         )
         try:
             with queue_failure.capture_logged_errors() as upload_log:  # the FTP/HTTP errors, for the history
-                async with farm_klipper_gcode.plain_gcode(file_path, plan, provider) as upload_path:
+                async with farm_klipper_gcode.plain_gcode(send_path, plan, provider) as upload_path:
                     uploaded = await self._upload_file_for_provider(
                         printer_id=item.printer_id,
                         provider=provider,
@@ -2533,6 +2537,8 @@ class PrintScheduler:
         # Clean up injected temp file after upload attempt
         if injected_path and injected_path.exists():
             injected_path.unlink(missing_ok=True)
+        if untitled_path:
+            untitled_path.unlink(missing_ok=True)
         if uploaded:
             farm_job_events.record(
                 "upload_done",

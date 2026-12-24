@@ -648,10 +648,29 @@ class BackgroundDispatchService:
         # fork: recorded so a file kept on the printer after the print is cleaned up when old
         await farm_printer_files.before_upload(job.printer_id, remote_path)
         if provider == "bambu":
-            if ftp_retry_enabled:
+            # fork: without the project's title, so the printer's screen lists it by its name
+            untitled_path = await farm_printer_files.untitled(file_path, provider, printer_model)
+            file_path = untitled_path or file_path
+            try:
+                if ftp_retry_enabled:
+                    return bool(
+                        await with_ftp_retry(
+                            upload_file_async,
+                            printer_ip,
+                            printer_access_code,
+                            file_path,
+                            remote_path,
+                            progress_callback=progress_callback,
+                            socket_timeout=ftp_timeout,
+                            printer_model=printer_model,
+                            max_retries=ftp_retry_count,
+                            retry_delay=ftp_retry_delay,
+                            operation_name=operation_name,
+                            non_retry_exceptions=(DispatchJobCancelled, PrinterFTPBusyError),
+                        )
+                    )
                 return bool(
-                    await with_ftp_retry(
-                        upload_file_async,
+                    await upload_file_async(
                         printer_ip,
                         printer_access_code,
                         file_path,
@@ -659,23 +678,11 @@ class BackgroundDispatchService:
                         progress_callback=progress_callback,
                         socket_timeout=ftp_timeout,
                         printer_model=printer_model,
-                        max_retries=ftp_retry_count,
-                        retry_delay=ftp_retry_delay,
-                        operation_name=operation_name,
-                        non_retry_exceptions=(DispatchJobCancelled, PrinterFTPBusyError),
                     )
                 )
-            return bool(
-                await upload_file_async(
-                    printer_ip,
-                    printer_access_code,
-                    file_path,
-                    remote_path,
-                    progress_callback=progress_callback,
-                    socket_timeout=ftp_timeout,
-                    printer_model=printer_model,
-                )
-            )
+            finally:
+                if untitled_path:
+                    untitled_path.unlink(missing_ok=True)
 
         self._raise_if_cancel_requested(job)
         client = self._provider_client_for_upload(job.printer_id, provider)
