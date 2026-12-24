@@ -1,5 +1,6 @@
 """Printfarm (fork): fingerprinted queue files on printers, reuse and clean-up of old ones. No printer is contacted."""
 
+import zipfile
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -88,6 +89,45 @@ async def test_a_file_sent_under_the_old_3mf_name_is_reused(async_client, db_ses
         assert await check(1, "bambu", "ip", "code", new, "A1", None) is False
     assert printer_files.reused_path(1, new) == new and printer_files.reused_path(2, new) == new
     printer_files._reusable.clear()
+
+
+def _sliced(path, title):
+    model = f'<model>\n <metadata name="Application">X</metadata>\n <metadata name="Title">{title}</metadata>\n</model>'
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("3D/3dmodel.model", model)
+        zf.writestr("Metadata/plate_1.gcode", "G28\n" * 5000)
+        zf.writestr("Metadata/plate_1.png", b"png", zipfile.ZIP_STORED)
+    return path
+
+
+@pytest.mark.asyncio
+async def test_a_bambu_file_goes_without_the_title_of_the_project_it_came_from(tmp_path):
+    """X1C 2026-12-24: the mirror's file carried the title of the shelf bracket it was started from, so the screen
+    did not list it under its own name; a file without a title was listed and reprinted."""
+    path = _sliced(tmp_path / "Mirror.gcode.3mf", "Shelf bracket v1")
+    before = path.read_bytes()
+    sent = await printer_files.untitled(path, "bambu", "X1C")
+    again = await printer_files.untitled(path, "bambu", "X1C")
+    try:
+        with zipfile.ZipFile(sent) as zf, zipfile.ZipFile(path) as original:
+            assert zf.testzip() is None
+            assert zf.namelist() == original.namelist()
+            assert b'<metadata name="Title"></metadata>' in zf.read("3D/3dmodel.model")
+            assert b'<metadata name="Application">X</metadata>' in zf.read("3D/3dmodel.model")
+            for name in ("Metadata/plate_1.gcode", "Metadata/plate_1.png"):
+                assert zf.read(name) == original.read(name)
+                assert zf.getinfo(name).compress_type == original.getinfo(name).compress_type
+        assert sent.read_bytes() == again.read_bytes()  # the same size every time: reused on the printer
+        assert path.read_bytes() == before
+    finally:
+        sent.unlink()
+        again.unlink()
+
+    assert await printer_files.untitled(path, "bambu", "A1") is None  # its screen goes by the file name
+    assert await printer_files.untitled(path, "moonraker", "K1") is None
+    assert await printer_files.untitled(_sliced(tmp_path / "Ring.gcode.3mf", ""), "bambu", "X1C") is None
+    (tmp_path / "broken.3mf").write_bytes(b"not a zip")
+    assert await printer_files.untitled(tmp_path / "broken.3mf", "bambu", "X1C") is None  # sent as it is
 
 
 @pytest.mark.asyncio
