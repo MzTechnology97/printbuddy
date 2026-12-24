@@ -120,12 +120,14 @@ def _collect_filaments(parent: ET.Element, into: list[dict]) -> None:
             slot_id = int(filament_id)
         except (ValueError, TypeError):
             continue
-        into.append(
-            {
-                "slot_id": slot_id,
-                "type": filament_elem.get("type", ""),
-                "color": filament_elem.get("color", ""),
-                "tray_info_idx": filament_elem.get("tray_info_idx", ""),
-                "used_grams": round(used_grams, 1),
-            }
-        )
+        row = {
+            "slot_id": slot_id,
+            "type": filament_elem.get("type", ""),
+            "color": filament_elem.get("color", ""),
+            "tray_info_idx": filament_elem.get("tray_info_idx", ""),
+            "used_grams": round(used_grams, 1),
+        }
+        # Fork (farm): a filament the slice prints only supports with, so its slot is not held to the part's colour.
+        if filament_elem.get("used_for_object") == "false" and filament_elem.get("used_for_support") == "true":
+            row["support_only"] = True
+        into.append(row)

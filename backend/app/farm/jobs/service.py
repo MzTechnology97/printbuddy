@@ -232,6 +232,8 @@ async def create_jobs(db: AsyncSession, requests: list[dict]) -> list[FarmPrintJ
         if not plates:
             raise HTTPException(422, f"No plate for {comp.code}")
         options = _queue_options(req, printer_id, plates)
+        if options and options.get("ams_mapping"):
+            await _check_slot_materials(db, plates[0], comp.color, printer_id, options["ams_mapping"])
         nozzle = await _slot_nozzles(db, plates[0], comp.color, printer_id, req.get("ams_mapping"))
         if nozzle is not None:  # each filament on the nozzle of its slot (one plate, see _queue_options)
             options["nozzles"] = nozzle
@@ -294,6 +296,22 @@ async def unsliced_plate_filaments(db: AsyncSession, plate: FarmPlate, color: st
 async def _free_nozzle(db: AsyncSession, plate: FarmPlate, color: str | None) -> bool:
     """``variants.free_nozzle`` of the plate in the component's colour: its slice follows the chosen slots."""
     return bool(await _read_project(db, plate, color, variants.free_nozzle))
+
+
+async def _check_slot_materials(
+    db: AsyncSession, plate: FarmPlate, color: str | None, printer_id: int, mapping: list[int]
+) -> None:
+    """Slots chosen by hand hold their filament's material: 422 otherwise (H2D 2026-12-22: the PLA supports went on
+    a black PETG slot and the print failed). A filament or slot that can't be read now is not checked."""
+    loaded = {t.get("global_tray_id"): t.get("type") for t in _loaded_trays(printer_id)}
+    for row in await unsliced_plate_filaments(db, plate, color) or []:
+        slot = row["slot_id"]
+        tray = mapping[slot - 1] if 0 < slot <= len(mapping) else -1
+        have, want = loaded.get(tray), row.get("type")
+        if have and want and _canonical_filament_type(have) != _canonical_filament_type(want):
+            raise HTTPException(
+                422, f"Filament {slot} is {want} but the slot chosen for it holds {have}: choose a {want} slot"
+            )
 
 
 async def _slot_nozzles(
@@ -1030,33 +1048,42 @@ def _slot_mapping(
     """Each filament the plate uses on a tray of the component's colour and a compatible material, the others
     -1 (position = slot_id - 1, as upstream's ``ams_mapping``); None when one of them has no such tray.
 
+    A filament that prints only supports (``support_only``) is not the component: its material in any colour,
+    the nearest to its own first (H2D 2026-12-22: grey PLA supports under a black PETG part).
+
     ``prefer_lowest`` (the "prefer lowest filament" setting): among the fitting trays the one with the least
     left, as the send dialog proposes it; otherwise the nearest colour."""
 
-    def distance(tray: dict) -> float:
-        return plan.color_distance(tray["color"].lstrip("#").lower()[:6], color_hex)
+    def distance(tray: dict, ref: str) -> float:
+        return plan.color_distance(tray["color"].lstrip("#").lower()[:6], ref)
 
     def left(tray: dict) -> float:
         remain = tray.get("remain", -1)
         return remain if isinstance(remain, (int, float)) and remain >= 0 else 101  # unknown: last, as the dialog
 
-    def rank(tray: dict) -> tuple:
+    def rank(tray: dict, ref: str) -> tuple:
         # An ACE with endless spool lists its trays in its runout order (_loaded_trays): that order, set
         # for that printer, beats the global setting.
         lowest = prefer_lowest and not tray.get("runout_ordered")
-        return (left(tray), distance(tray)) if lowest else (distance(tray),)
+        return (left(tray), distance(tray, ref)) if lowest else (distance(tray, ref),)
 
     mapping = [-1] * max(f["slot_id"] for f in used)
     for f in used:
         want = _canonical_filament_type(f.get("type") or "")
+        ref, limit = color_hex, tolerance
+        if f.get("support_only"):
+            own = (f.get("color") or "").lstrip("#").lower()[:6]
+            ref, limit = (own if HEX_RE.fullmatch(own) else color_hex), math.inf
         fits = [
             t
             for t in trays
-            if t.get("color") and (not want or _canonical_filament_type(t["type"]) == want) and distance(t) <= tolerance
+            if t.get("color")
+            and (not want or _canonical_filament_type(t["type"]) == want)
+            and distance(t, ref) <= limit
         ]
         if not fits:
             return None
-        mapping[f["slot_id"] - 1] = min(fits, key=rank)["global_tray_id"]
+        mapping[f["slot_id"] - 1] = min(fits, key=lambda t: rank(t, ref))["global_tray_id"]
     return mapping
 
 

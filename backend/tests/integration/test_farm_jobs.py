@@ -452,6 +452,9 @@ async def test_dual_nozzle_slots_pick_each_filaments_nozzle(async_client, db_ses
     # A filament without a slot, or a slot whose nozzle isn't known: the job isn't made.
     for mapping in ([1], [1, -1], [1, 9]):
         assert (await async_client.post(f"{API}/jobs", json={"jobs": [job(mapping)]})).status_code == 422
+    # A slot holding another material (the PETG on the PLA slot): not made, the print would fail.
+    r = await async_client.post(f"{API}/jobs", json={"jobs": [job([2, 128])]})
+    assert r.status_code == 422 and "Filament 1 is PETG but the slot chosen for it holds PLA" in r.text
 
     # A job queued when one filament was all a plate could choose for (queue_options "nozzle"): all on that nozzle.
     old = FarmPrintJob(
@@ -532,6 +535,25 @@ def test_slot_mapping_follows_the_component_colour_not_the_3mf():
     ]
     assert service._slot_mapping(used, trays, "111111", 80) == [-1, -1, 2]
     assert service._slot_mapping(used, trays[:2], "111111", 80) is None  # no black PETG loaded
+
+
+def test_support_only_filament_takes_its_material_in_any_colour():
+    """H2D 2026-12-22: black PETG part, grey PLA supports in the AMS HT. The supports aren't the component's colour:
+    the PLA is found (nearest to its own grey) and never the second black PETG."""
+    used = [
+        {"slot_id": 1, "type": "PETG", "color": "#000000"},
+        {"slot_id": 2, "type": "PLA", "color": "#757575", "support_only": True},
+    ]
+    trays = [
+        {"type": "PETG", "color": "000000FF", "global_tray_id": 0},
+        {"type": "PETG", "color": "000000FF", "global_tray_id": 1},
+        {"type": "PLA", "color": "#FFFFFF", "global_tray_id": 2},
+        {"type": "PLA", "color": "9B9EA0FF", "global_tray_id": 128},
+    ]
+    assert service._slot_mapping(used, trays, "000000", 80) == [0, 128]
+    assert service._slot_mapping(used, trays[:2], "000000", 80) is None  # no PLA at all: the material still counts
+    held = [used[0], {k: v for k, v in used[1].items() if k != "support_only"}]
+    assert service._slot_mapping(held, trays, "000000", 80) is None  # a part filament keeps the component's colour
 
 
 @pytest.mark.asyncio
