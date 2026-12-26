@@ -23,7 +23,9 @@ import logging
 import re
 import shutil
 import tempfile
+import uuid
 import zipfile
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -139,10 +141,8 @@ async def check_reusable(
         return False
     if name not in names:
         # Until December 2026 Bambu files were sent as ``.3mf``: one of those, at this very size, is the same file.
-        # Not on an X1: its screen lists only ``.gcode.3mf`` files for a reprint, so it gets the new name.
         old = name.removesuffix(".gcode.3mf") + ".3mf"
-        x1 = (model or "").upper().replace(" ", "").startswith("X1")
-        if not name.endswith(".gcode.3mf") or x1 or size is None or names.get(old) != size:
+        if not name.endswith(".gcode.3mf") or size is None or names.get(old) != size:
             return False
         _reused_as[(printer_id, remote_path)] = remote_path[: -len(name)] + old
         remote_path = _reused_as[(printer_id, remote_path)]
@@ -158,16 +158,31 @@ def reused_path(printer_id: int, remote_path: str) -> str:
     return _reused_as.pop((printer_id, remote_path), remote_path)
 
 
-_TITLE_RE = re.compile(rb'(<metadata name="Title">)[^<]+(</metadata>)')
+_ITEM_RE = re.compile(rb'(<item\b[^>]*?\bp:UUID=")([^"]+)')
 _MODEL_XML = "3D/3dmodel.model"
 
 
-def _write_untitled(path: Path) -> Path | None:
+def _distinct_item_uuids(model: bytes) -> bytes:
+    """The model with a UUID of its own on every build item; the first of each repeated one keeps it."""
+    seen: Counter[bytes] = Counter()
+
+    def item(m: re.Match[bytes]) -> bytes:
+        seen[m[2]] += 1
+        if seen[m[2]] == 1:
+            return m[0]
+        # derived from the old one, so that the same file always comes out the same
+        return m[1] + str(uuid.uuid5(uuid.NAMESPACE_OID, f"{m[2].decode()}:{seen[m[2]]}")).encode()
+
+    return _ITEM_RE.sub(item, model)
+
+
+def _write_listable(path: Path) -> Path | None:
     with zipfile.ZipFile(path) as src:
         if _MODEL_XML not in src.namelist():
             return None
-        model, found = _TITLE_RE.subn(rb"\1\2", src.read(_MODEL_XML))
-        if not found:
+        original = src.read(_MODEL_XML)
+        model = _distinct_item_uuids(original)
+        if model == original:
             return None
         with tempfile.NamedTemporaryFile(delete=False, suffix=".3mf") as tmp:
             out = Path(tmp.name)
@@ -185,19 +200,21 @@ def _write_untitled(path: Path) -> Path | None:
         return out
 
 
-async def untitled(path: Path, provider: str, model: str | None) -> Path | None:
-    """A temporary copy of the 3MF without its project title, for the caller to send and delete; None: send ``path``.
+async def listable(path: Path, provider: str, model: str | None) -> Path | None:
+    """A temporary copy of the 3MF that an X1 lists on its screen, for the caller to send and delete; None: send
+    ``path``.
 
-    A Bambu screen names a file by the title inside it, when there is one: a project started from another one
-    kept that one's title, and its file could not be found for a reprint. Without a title the screen shows the
-    file name. Not needed on the A1 and P1, which go by the file name.
+    Orca and Bambu Studio give every instance of an object the same build item UUID, which the 3MF production
+    extension wants unique. An X1 prints such a file but leaves it out of its file list, so it can't be printed
+    again from the screen (X1C firmware 01.10, tried on the printer on 2026-12-26: neither the project's title nor
+    the extension matters). Other models are not known to do this.
     """
-    if provider != "bambu" or (model or "").upper().startswith(("A1", "P1")):
+    if provider != "bambu" or not (model or "").upper().replace(" ", "").startswith("X1"):
         return None
     try:
-        return await asyncio.to_thread(_write_untitled, path)
-    except Exception as exc:  # only how the screen names it: send the file as it is
-        logger.warning("Could not take the title out of %s: %s", path, exc)
+        return await asyncio.to_thread(_write_listable, path)
+    except Exception as exc:  # only whether the screen lists it: send the file as it is
+        logger.warning("Could not give the build items of %s their own UUIDs: %s", path, exc)
         return None
 
 
