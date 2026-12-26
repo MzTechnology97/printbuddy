@@ -2456,10 +2456,10 @@ class PrintScheduler:
         # 3MF rewrite, while Moonraker/K-series must keep .gcode/.3mf intact.
         remote_filename = self._remote_filename_for_provider(plan[0] if plan else filename, provider)
         remote_filename = await farm_printer_files.fingerprint(remote_filename, file_path)  # fork: reuse on printer
-        # fork: an X1 gets a copy that its screen lists for a reprint. The fingerprint above is the
-        # original's, which is how the farm knows a print started from the screen.
-        listable_path = await farm_printer_files.listable(file_path, provider, printer.model)
-        send_path = listable_path or file_path
+        # fork: a copy that can be printed again from the printer's screen. The fingerprint above is the original's,
+        # which is how the farm knows a print started from there.
+        screen_path = await farm_printer_files.for_screen(file_path, provider, printer.model)
+        send_path = screen_path or file_path
         # Upload to root directory (not /cache/) - the start_print command references
         # files by name only (ftp://{filename}), so they must be in the root
         remote_path = f"/{remote_filename}"
@@ -2537,8 +2537,8 @@ class PrintScheduler:
         # Clean up injected temp file after upload attempt
         if injected_path and injected_path.exists():
             injected_path.unlink(missing_ok=True)
-        if listable_path:
-            listable_path.unlink(missing_ok=True)
+        if screen_path:
+            screen_path.unlink(missing_ok=True)
         if uploaded:
             farm_job_events.record(
                 "upload_done",

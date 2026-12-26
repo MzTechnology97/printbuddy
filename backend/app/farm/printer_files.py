@@ -158,6 +158,7 @@ def reused_path(printer_id: int, remote_path: str) -> str:
     return _reused_as.pop((printer_id, remote_path), remote_path)
 
 
+_TITLE_RE = re.compile(rb'(<metadata name="Title">)[^<]+(</metadata>)')
 _ITEM_RE = re.compile(rb'(<item\b[^>]*?\bp:UUID=")([^"]+)')
 _MODEL_XML = "3D/3dmodel.model"
 
@@ -176,12 +177,12 @@ def _distinct_item_uuids(model: bytes) -> bytes:
     return _ITEM_RE.sub(item, model)
 
 
-def _write_listable(path: Path) -> Path | None:
+def _write_for_screen(path: Path) -> Path | None:
     with zipfile.ZipFile(path) as src:
         if _MODEL_XML not in src.namelist():
             return None
         original = src.read(_MODEL_XML)
-        model = _distinct_item_uuids(original)
+        model = _TITLE_RE.sub(rb"\1\2", _distinct_item_uuids(original))
         if model == original:
             return None
         with tempfile.NamedTemporaryFile(delete=False, suffix=".3mf") as tmp:
@@ -200,21 +201,22 @@ def _write_listable(path: Path) -> Path | None:
         return out
 
 
-async def listable(path: Path, provider: str, model: str | None) -> Path | None:
-    """A temporary copy of the 3MF that an X1 lists on its screen, for the caller to send and delete; None: send
-    ``path``.
+async def for_screen(path: Path, provider: str, model: str | None) -> Path | None:
+    """A temporary copy of the 3MF that can be printed again from the printer's screen and is then recognised, for
+    the caller to send and delete; None: send ``path``.
 
-    Orca and Bambu Studio give every instance of an object the same build item UUID, which the 3MF production
-    extension wants unique. An X1 prints such a file but leaves it out of its file list, so it can't be printed
-    again from the screen (X1C firmware 01.10, tried on the printer on 2026-12-26: neither the project's title nor
-    the extension matters). Other models are not known to do this.
+    - Orca and Bambu Studio give every instance of an object the same build item UUID, which the 3MF production
+      extension wants unique. An X1C prints such a file but leaves it out of its file list.
+    - A print started from the screen is reported under the project's title, when the file has one: without the
+      file's name, and the fingerprint in it, neither its archive nor its batch is known.
+    Both seen on an X1C (firmware 01.10) on 2026-12-26. Not needed on the A1 and P1, which report the file name.
     """
-    if provider != "bambu" or not (model or "").upper().replace(" ", "").startswith("X1"):
+    if provider != "bambu" or (model or "").upper().startswith(("A1", "P1")):
         return None
     try:
-        return await asyncio.to_thread(_write_listable, path)
-    except Exception as exc:  # only whether the screen lists it: send the file as it is
-        logger.warning("Could not give the build items of %s their own UUIDs: %s", path, exc)
+        return await asyncio.to_thread(_write_for_screen, path)
+    except Exception as exc:  # only what the screen makes of it: send the file as it is
+        logger.warning("Could not prepare %s for a reprint from the screen: %s", path, exc)
         return None
 
 
