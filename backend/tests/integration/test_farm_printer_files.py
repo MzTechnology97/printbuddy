@@ -1,5 +1,6 @@
 """Printfarm (fork): fingerprinted queue files on printers, reuse and clean-up of old ones. No printer is contacted."""
 
+import re
 import zipfile
 from datetime import timedelta
 from unittest.mock import patch
@@ -68,7 +69,7 @@ async def test_a_file_cut_short_on_the_printer_is_sent_again(async_client, db_se
 @pytest.mark.asyncio
 async def test_a_file_sent_under_the_old_3mf_name_is_reused(async_client, db_session):
     """Bambu files used to go as ``.3mf``: the same fingerprint at the same size is the same file, started by
-    its old name, except on an X1 (its screen lists only ``.gcode.3mf`` files for a reprint)."""
+    its old name."""
 
     async def names(*args):
         return {"Sopra__1a2b3c4d.3mf": 75976370}
@@ -85,14 +86,15 @@ async def test_a_file_sent_under_the_old_3mf_name_is_reused(async_client, db_ses
         assert printer_files.reused_path(1, new) == new  # once
 
         assert await check(1, "bambu", "ip", "code", new, "A1", 1000) is False  # another size
-        assert await check(2, "bambu", "ip", "code", new, "X1C", 75976370) is False
+        assert await check(2, "bambu", "ip", "code", new, "X1C", 75976370) is True
         assert await check(1, "bambu", "ip", "code", new, "A1", None) is False
-    assert printer_files.reused_path(1, new) == new and printer_files.reused_path(2, new) == new
+    assert printer_files.reused_path(2, new) == "/Sopra__1a2b3c4d.3mf"
     printer_files._reusable.clear()
 
 
-def _sliced(path, title):
-    model = f'<model>\n <metadata name="Application">X</metadata>\n <metadata name="Title">{title}</metadata>\n</model>'
+def _sliced(path, *uuids):
+    items = "".join(f'  <item objectid="2" p:UUID="{u}" transform="1 0 0" printable="1"/>\n' for u in uuids)
+    model = f'<model>\n <build p:UUID="b0">\n{items} </build>\n</model>'
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("3D/3dmodel.model", model)
         zf.writestr("Metadata/plate_1.gcode", "G28\n" * 5000)
@@ -101,19 +103,23 @@ def _sliced(path, title):
 
 
 @pytest.mark.asyncio
-async def test_a_bambu_file_goes_without_the_title_of_the_project_it_came_from(tmp_path):
-    """X1C 2026-12-24: the mirror's file carried the title of the shelf bracket it was started from, so the screen
-    did not list it under its own name; a file without a title was listed and reprinted."""
-    path = _sliced(tmp_path / "Mirror.gcode.3mf", "Shelf bracket v1")
+async def test_an_x1_gets_every_build_item_with_a_uuid_of_its_own(tmp_path):
+    """X1C 2026-12-26: a file whose objects have several instances (one UUID for all of them, as Orca writes it)
+    printed but was not on the screen's file list; with distinct UUIDs it was."""
+    path = _sliced(tmp_path / "Mirror.gcode.3mf", "u2", "u2", "u3", "u2")
     before = path.read_bytes()
-    sent = await printer_files.untitled(path, "bambu", "X1C")
-    again = await printer_files.untitled(path, "bambu", "X1C")
+    sent = await printer_files.listable(path, "bambu", "X1C")
+    again = await printer_files.listable(path, "bambu", "X1C")
     try:
         with zipfile.ZipFile(sent) as zf, zipfile.ZipFile(path) as original:
             assert zf.testzip() is None
             assert zf.namelist() == original.namelist()
-            assert b'<metadata name="Title"></metadata>' in zf.read("3D/3dmodel.model")
-            assert b'<metadata name="Application">X</metadata>' in zf.read("3D/3dmodel.model")
+            model = zf.read("3D/3dmodel.model").decode()
+            uuids = re.findall(r'<item [^>]*p:UUID="([^"]+)"', model)
+            assert len(set(uuids)) == 4 and (uuids[0], uuids[2]) == ("u2", "u3")
+            for new in (uuids[1], uuids[3]):  # nothing else in the model changes
+                model = model.replace(new, "u2")
+            assert model == original.read("3D/3dmodel.model").decode()
             for name in ("Metadata/plate_1.gcode", "Metadata/plate_1.png"):
                 assert zf.read(name) == original.read(name)
                 assert zf.getinfo(name).compress_type == original.getinfo(name).compress_type
@@ -123,11 +129,11 @@ async def test_a_bambu_file_goes_without_the_title_of_the_project_it_came_from(t
         sent.unlink()
         again.unlink()
 
-    assert await printer_files.untitled(path, "bambu", "A1") is None  # its screen goes by the file name
-    assert await printer_files.untitled(path, "moonraker", "K1") is None
-    assert await printer_files.untitled(_sliced(tmp_path / "Ring.gcode.3mf", ""), "bambu", "X1C") is None
+    assert await printer_files.listable(path, "bambu", "P2S") is None  # only the X1 is known to need it
+    assert await printer_files.listable(path, "moonraker", "K1") is None
+    assert await printer_files.listable(_sliced(tmp_path / "Ring.gcode.3mf", "u2", "u3"), "bambu", "X1C") is None
     (tmp_path / "broken.3mf").write_bytes(b"not a zip")
-    assert await printer_files.untitled(tmp_path / "broken.3mf", "bambu", "X1C") is None  # sent as it is
+    assert await printer_files.listable(tmp_path / "broken.3mf", "bambu", "X1C") is None  # sent as it is
 
 
 @pytest.mark.asyncio

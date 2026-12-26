@@ -648,9 +648,9 @@ class BackgroundDispatchService:
         # fork: recorded so a file kept on the printer after the print is cleaned up when old
         await farm_printer_files.before_upload(job.printer_id, remote_path)
         if provider == "bambu":
-            # fork: without the project's title, so the printer's screen lists it by its name
-            untitled_path = await farm_printer_files.untitled(file_path, provider, printer_model)
-            file_path = untitled_path or file_path
+            # fork: an X1 gets a copy that its screen lists for a reprint
+            listable_path = await farm_printer_files.listable(file_path, provider, printer_model)
+            file_path = listable_path or file_path
             try:
                 if ftp_retry_enabled:
                     return bool(
@@ -681,8 +681,8 @@ class BackgroundDispatchService:
                     )
                 )
             finally:
-                if untitled_path:
-                    untitled_path.unlink(missing_ok=True)
+                if listable_path:
+                    listable_path.unlink(missing_ok=True)
 
         self._raise_if_cancel_requested(job)
         client = self._provider_client_for_upload(job.printer_id, provider)
