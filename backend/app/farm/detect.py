@@ -13,6 +13,7 @@ from backend.app.utils.printer_models import normalize_printer_model
 
 MODEL_ENTRY = "3D/3dmodel.model"
 PROJECT_SETTINGS_ENTRY = "Metadata/project_settings.config"
+SLICE_INFO_ENTRY = "Metadata/slice_info.config"
 
 # Values match the upstream ``preferred_slicer`` setting where a sidecar exists.
 SLICER_ORCA = "orcaslicer"
@@ -27,6 +28,7 @@ SLICEABLE = (SLICER_ORCA, SLICER_BAMBU)
 PRINTER_MODEL_ALIASES = {"Voron Voron 2.4 350": "Sovol SV08"}
 
 _METADATA_RE = re.compile(rb'<metadata\s+name="([^"]+)"[^>]*?(?:/>|>([^<]*)</metadata>)')
+_SLICE_HEADER_RE = re.compile(rb'<header_item\s+key="([^"]+)"\s+value="([^"]*)"')
 # The model header is tiny; this cap only bounds pathological files.
 _HEADER_LIMIT = 1024 * 1024
 
@@ -56,10 +58,25 @@ def _read_header_metadata(zf: zipfile.ZipFile) -> dict[str, str]:
                 break
     buf = buf.split(b"<resources", 1)[0]
     # The first of a repeated name wins: the Orca CLI writes its own ``OrcaSlicer`` tag and keeps the project's after it.
-    return {
+    metadata = {
         name.decode("utf-8", "replace"): (value or b"").decode("utf-8", "replace").strip()
         for name, value in reversed(_METADATA_RE.findall(buf))
     }
+    if "OrcaSlicer" in metadata and _saved_by_bambu_studio(zf, metadata.get("Application", "")):
+        del metadata["OrcaSlicer"]
+    return metadata
+
+
+def _saved_by_bambu_studio(zf: zipfile.ZipFile, application: str) -> bool:
+    """An Orca project saved again in Bambu Studio keeps Orca's ``OrcaSlicer`` tag. ``slice_info.config`` is written
+    anew at every save and tells them apart: Orca puts its ``OrcaSlicer-Version`` there, Bambu Studio only its own
+    version, the one in ``Application``. Without that header the tag is believed."""
+    if not application.startswith("BambuStudio-0") or SLICE_INFO_ENTRY not in zf.namelist():
+        return False
+    with zf.open(SLICE_INFO_ENTRY) as fh:
+        header = dict(_SLICE_HEADER_RE.findall(fh.read(64 * 1024).split(b"</header>", 1)[0]))
+    client = header.get(b"X-BBL-Client-Version", b"").decode("utf-8", "replace")
+    return b"OrcaSlicer-Version" not in header and application == f"BambuStudio-{client}"
 
 
 def read_project_settings(fh) -> dict:
@@ -78,7 +95,7 @@ def detect_slicer(metadata: dict[str, str]) -> str:
     """Which slicer saved the project. Rule verified on the farm's NAS files.
 
     Orca 2.4+ writes ``Application=BambuStudio-02.xx`` for compatibility, so the
-    ``OrcaSlicer`` tag wins over the Application value.
+    ``OrcaSlicer`` tag wins over the Application value (``_read_header_metadata`` drops one left by an earlier save).
     """
     app = metadata.get("Application", "")
     if app.startswith("Creality_Print"):
