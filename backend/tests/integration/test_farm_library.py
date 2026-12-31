@@ -80,6 +80,27 @@ class TestDetection:
         assert info.printer_model_raw == raw
         assert info.printer_model == expected
 
+    @pytest.mark.parametrize(
+        ("header", "expected"),
+        [
+            # Saved in Orca, then in Bambu Studio, which keeps Orca's tag but writes slice_info anew (X2D 2026-12-29)
+            ({"X-BBL-Client-Version": "02.06.00.51"}, ("bambu_studio", "BambuStudio-02.06.00.51")),
+            (
+                {"X-BBL-Client-Version": "02.06.00.51", "OrcaSlicer-Version": "2.5.0"},
+                ("orcaslicer", "OrcaSlicer-2.5.0"),
+            ),
+            ({"X-BBL-Client-Version": "02.08.02.61"}, ("orcaslicer", "OrcaSlicer-2.5.0")),  # not that save's
+            ({}, ("orcaslicer", "OrcaSlicer-2.5.0")),
+        ],
+    )
+    def test_an_orca_tag_kept_by_bambu_studio(self, tmp_path, header, expected):
+        path = make_3mf(tmp_path / "x.3mf", ORCA_25)
+        items = "".join(f'<header_item key="{k}" value="{v}"/>' for k, v in header.items())
+        with zipfile.ZipFile(path, "a") as zf:
+            zf.writestr("Metadata/slice_info.config", f"<config><header>{items}</header></config>")
+        info = detect.inspect_3mf(path)
+        assert (info.slicer, info.application) == expected
+
     def test_metadata_after_resources_is_ignored(self, tmp_path):
         path = make_3mf(tmp_path / "x.3mf", {}, body='<metadata name="OrcaSlicer">x</metadata>')
         assert detect.inspect_3mf(path).slicer == detect.SLICER_CAD
